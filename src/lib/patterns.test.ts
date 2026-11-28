@@ -12,6 +12,15 @@ const build = (leginUp: boolean, outUp: boolean, outVol = 400) => {
 };
 
 describe("Legin-Boring-Legout", () => {
+  it("rejects a zero-range boring zone instead of producing equal entry, SL and TP", () => {
+    const c = build(true, true);
+    c[21] = { t: 21, o: 104, h: 104, l: 104, c: 104, v: 120 };
+    const r = evaluateAt(c, 20);
+    expect(r?.ok).toBe(false);
+    if (!r || r.ok) throw new Error("Expected a rejected zero-range base");
+    expect(r.rejection.reason).toContain("zero or invalid");
+    expect(detectAt(c, 20)).toBeNull();
+  });
   it("detects Rally-Base-Rally as BUY with limit=boring high, SL=boring low", () => {
     const r = detectAt(build(true, true), 20)!;
     expect(r.type).toBe("RBR");

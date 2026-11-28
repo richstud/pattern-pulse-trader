@@ -1,16 +1,18 @@
 """cTrader Open API engine: auth -> load symbols -> seed history once -> build every timeframe from
 live ticks -> detect on bar close -> (optional) LIMIT order. No trendbar polling while running.
 Runs under Twisted. Signals and status are written to Postgres for the API/dashboard."""
-import os, time, math, logging, yaml
+import os, time, logging, yaml
 from twisted.internet import reactor, task
 from ctrader_open_api import Client, Protobuf, TcpProtocol, EndPoints
 from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAApplicationAuthReq, ProtoOAAccountAuthReq, ProtoOASymbolsListReq,
     ProtoOASymbolByIdReq, ProtoOAGetTrendbarsReq, ProtoOANewOrderReq, ProtoOAErrorRes,
-    ProtoOAGetAccountListByAccessTokenReq, ProtoOASubscribeSpotsReq, ProtoOASpotEvent)
+    ProtoOAGetAccountListByAccessTokenReq, ProtoOASubscribeSpotsReq, ProtoOASpotEvent,
+    ProtoOAOrderErrorEvent, ProtoOAExecutionEvent)
 from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOATrendbarPeriod, ProtoOAOrderType, ProtoOATradeSide
 from . import db
 from .patterns import evaluate, MAX_BORING, MAX_LEGOUT
+from .orders import order_volume, order_prices, order_outcome
 
 os.makedirs("logs", exist_ok=True)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
@@ -42,6 +44,8 @@ SEED_BARS = max(40, int(CFG.get("atr_period", 14)) + 20)  # closed bars seeded o
 tick_bars = {}     # (sym, tf) -> list of closed bars (in memory, newest last)
 cur_bar = {}       # (sym, tf) -> bar being built
 last_px = {}       # sym -> last bid
+quotes = {}        # sym -> separately timestamped bid/ask (for order validation only)
+pending_orders = {}  # clientMsgId -> signal id; never automatically retry an uncertain submission
 by_symbol_id = {}  # symbolId -> name
 MAX_TICK_BARS = 200
 
@@ -95,7 +99,10 @@ def beat(ok, detail=""):
 
 def send(req):
     d = client.send(req)
-    d.addErrback(lambda f: log.error("request failed: %s", f.getErrorMessage()))
+    def failed(f):
+        log.error("request failed: %s", f.getErrorMessage())
+        return f  # preserve the failure for the caller's retry/error handler
+    d.addErrback(failed)
     return d
 
 def check(msg):
@@ -160,7 +167,9 @@ def got_details(m, found):
     m = check(m)
     by_id = {v: k for k, v in found.items()}
     for s in m.symbol:
-        symbols[by_id[s.symbolId]] = {"id": s.symbolId, "digits": s.digits, "lotSize": s.lotSize}
+        symbols[by_id[s.symbolId]] = {"id": s.symbolId, "digits": s.digits,
+            **{key: getattr(s, key) for key in ("lotSize", "minVolume", "maxVolume", "stepVolume",
+                                               "slDistance", "tpDistance", "distanceSetIn")}}
     ready = True
     by_symbol_id.clear()
     by_symbol_id.update({v["id"]: k for k, v in symbols.items()})
@@ -175,6 +184,10 @@ def on_disconnected(_, reason):
     ready = False
     seed_queue.clear()
     cur_bar.clear()
+    quotes.clear()
+    for sig_id in list(pending_orders.values()):
+        update_order(sig_id, "unknown", "Connection lost before broker confirmation; check cTrader before retrying")
+    pending_orders.clear()
     beat(False, f"disconnected: {reason}")
     log.warning("disconnected: %s - reconnecting in 5s", reason)
     reactor.callLater(5, client.startService)
@@ -302,12 +315,22 @@ def flush_bars():
             close_bar(key)
 
 def on_message(_, msg):
+    if msg.payloadType in (ProtoOAExecutionEvent().payloadType, ProtoOAOrderErrorEvent().payloadType):
+        handle_order_message(msg)
+        return
     if msg.payloadType != ProtoOASpotEvent().payloadType:
         return
     m = Protobuf.extract(msg)
     sym = by_symbol_id.get(m.symbolId)
     if not sym:
         return
+    q = quotes.setdefault(sym, {})
+    for field in ("bid", "ask"):
+        if m.HasField(field):
+            q[field] = getattr(m, field) / 100000
+            q[field + "_time"] = time.time()
+    if "bid_time" in q and "ask_time" in q:
+        q["time"] = min(q["bid_time"], q["ask_time"])
     if m.HasField("bid"):
         last_px[sym] = m.bid / 100000
     if sym in last_px:
@@ -349,27 +372,79 @@ def save(sym, tf, s):
     if AUTO:
         place(row[0], sym, s)
 
-def place(sig_id, sym, s):
-    info = symbols[sym]
-    rnd = lambda p: round(p, info["digits"])
-    vol = int(math.floor(CFG["volume_lots"] * info["lotSize"] / 100) * 100)
-    req = ProtoOANewOrderReq(ctidTraderAccountId=ACC, symbolId=info["id"],
-        orderType=ProtoOAOrderType.Value("LIMIT"),
-        tradeSide=ProtoOATradeSide.Value(s["side"]), volume=vol,
-        limitPrice=rnd(s["limit"]), stopLoss=rnd(s["sl"]), takeProfit=rnd(s["tp"]),
-        label="LBL", comment=f"{s['code']}")
-    def ok(m):
-        try:
-            check(m); status, note = "sent", ""
-        except RuntimeError as e:
-            status, note = "rejected", str(e)
+def update_order(sig_id, status, note, order_id=None):
+    if order_id and status in ("accepted", "filled", "partially_filled"):
+        note = f"{note} · Broker order #{order_id}"
+    with db.conn() as c:
+        # A late timeout/unrecognized reply must not overwrite a confirmed broker event.
+        guard = " and status in ('pending','submitting','unknown')" if status == "unknown" else ""
+        result = c.execute("update signals set status=%s, note=%s, order_id=coalesce(%s,order_id) where id=%s" + guard,
+                           (status, note, order_id, sig_id))
+        if result.rowcount == 0:
+            return
+    log.info("order %s for signal %s broker_order=%s %s", status, sig_id, order_id or "-", note)
+
+def handle_order_message(msg, sig_id=None):
+    m = Protobuf.extract(msg)
+    if hasattr(m, "ctidTraderAccountId") and m.HasField("ctidTraderAccountId") and m.ctidTraderAccountId != ACC:
+        return
+    if sig_id is None:
+        sig_id = pending_orders.get(msg.clientMsgId)
+    if sig_id is None and isinstance(m, ProtoOAExecutionEvent) and m.HasField("order"):
+        order = m.order
+        if order.clientOrderId.startswith("LBL-") and order.clientOrderId[4:].isdigit():
+            sig_id = int(order.clientOrderId[4:])
+    outcome = order_outcome(m)
+    if sig_id is None and outcome and outcome[2]:
         with db.conn() as c:
-            c.execute("update signals set status=%s, note=%s where id=%s", (status, note, sig_id))
-        log.info("order %s for signal %s %s", status, sig_id, note)
-    send(req).addCallback(ok)
+            row = c.execute("select id from signals where order_id=%s", (outcome[2],)).fetchone()
+        if row:
+            sig_id = row[0]
+    if sig_id is None:
+        if outcome and outcome[0] == "rejected":
+            log.warning("unmatched broker rejection: %s", outcome[1])
+        return
+    if outcome:
+        update_order(sig_id, *outcome)
+        pending_orders.pop(f"LBL-{sig_id}", None)
+    else:
+        update_order(sig_id, "unknown", "No broker order acknowledgement; check cTrader before retrying")
+
+def place(sig_id, sym, s):
+    try:
+        info = symbols[sym]
+        vol = order_volume(CFG["volume_lots"], info)
+        entry, sl, tp = order_prices(s, info, quotes.get(sym), time.time())
+        req = ProtoOANewOrderReq(ctidTraderAccountId=ACC, symbolId=info["id"],
+            orderType=ProtoOAOrderType.Value("LIMIT"),
+            tradeSide=ProtoOATradeSide.Value(s["side"]), volume=vol,
+            limitPrice=entry, stopLoss=sl, takeProfit=tp,
+            label="LBL", comment=s["code"], clientOrderId=f"LBL-{sig_id}")
+    except (ValueError, KeyError, ArithmeticError) as e:
+        update_order(sig_id, "rejected", f"Local validation: {e}")
+        return
+    request_id = f"LBL-{sig_id}"
+    pending_orders[request_id] = sig_id
+    update_order(sig_id, "submitting", "Awaiting broker confirmation")
+    log.info("submitting signal=%s %s volume_cents=%s limit=%s sl=%s tp=%s", sig_id, sym, vol, entry, sl, tp)
+    def failed(f):
+        pending_orders.pop(request_id, None)
+        update_order(sig_id, "unknown", f"No broker confirmation: {f.getErrorMessage()}; not automatically retried")
+        return None
+    try:
+        # Use the raw Deferred: the generic request logger must not swallow submission failures.
+        d = client.send(req, clientMsgId=request_id, responseTimeoutInSeconds=15)
+        d.addCallback(lambda m: handle_order_message(m, sig_id))
+        d.addErrback(failed)
+    except Exception as e:
+        pending_orders.pop(request_id, None)
+        update_order(sig_id, "unknown", f"Submission interrupted: {e}; check cTrader before retrying")
 
 if __name__ == "__main__":
     db.init()
+    with db.conn() as c:
+        c.execute("""update signals set status='unknown', note='Previous submission has no saved broker confirmation; check cTrader history'
+                     where status in ('pending','submitting','sent') and order_id is null""")
     beat(False, "starting")
     log.info("env=%s account=%s auto_execute=%s", ENV, ACC, AUTO)
     client.setConnectedCallback(on_connected)

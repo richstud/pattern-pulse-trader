@@ -5,3 +5,10 @@
 - [x] Run connection tests and browser checks, then commit.
 
 Validation: 15 tests passed; browser checks cover saved-key reload, timeout recovery, engine disconnect, API failure, forgetting credentials, and mobile layouts using controlled VPS responses. Live VPS access and Netlify deployment were not verified.
+# Broker order fixes
+- [x] Validate broker volume limits without silently increasing configured lots.
+- [x] Validate nonzero base zones and broker-rounded price/stop levels.
+- [x] Track broker acknowledgements, rejection events, and uncertain submission outcomes accurately.
+- [x] Test both detector runtimes and broker-response flow; commit and provide VPS update commands.
+
+Validation: 26 Python tests and 30 frontend tests passed; controlled VPS responses show rejected reasons, accepted/unknown statuses and zero-zone rejections in the dashboard. Actual VPS deployment and a broker-accepted demo trade remain unverified; the user must rebuild the VPS engine.

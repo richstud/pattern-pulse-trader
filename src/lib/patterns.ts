@@ -64,6 +64,8 @@ export function evaluateAt(candles: Candle[], i: number, rrMultiple = 2, period 
     zoneH = Math.max(zoneH, b.h); zoneL = Math.min(zoneL, b.l);
   }
   const start = i + n + 1;
+  if (!Number.isFinite(zoneH) || !Number.isFinite(zoneL) || zoneH <= zoneL)
+    return fail("Boring zone has zero or invalid wick-to-wick size", start);
   const up = candles[start]!.c > candles[start]!.o;
   let total = 0;
   for (let k = 1; k <= MAX_LEGOUT; k++) {

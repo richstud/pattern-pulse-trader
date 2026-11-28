@@ -1,4 +1,5 @@
 """Legin-Boring-Legout detector. MUST mirror src/lib/patterns.ts."""
+from math import isfinite
 
 def tr(c, p):
     return max(c["h"] - c["l"], abs(c["h"] - p["c"]), abs(c["l"] - p["c"]))
@@ -54,6 +55,8 @@ def evaluate(cs, i, cfg):
             return fail(f"Legin size not 2× boring #{k} size", bi)
         zh, zl = max(zh, b["h"]), min(zl, b["l"])
     start = i + nb + 1
+    if not isfinite(zh) or not isfinite(zl) or zh <= zl:
+        return fail("Boring zone has zero or invalid wick-to-wick size", start)
     up = cs[start]["c"] > cs[start]["o"]
     total = 0.0
     for k in range(1, MAX_LEGOUT + 1):

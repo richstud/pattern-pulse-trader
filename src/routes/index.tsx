@@ -378,7 +378,7 @@ function SignalTable({ signals }: { signals: DisplaySignal[] }) {
               <td className="px-3 py-2 text-bull">{s.tp.toFixed(d)}</td>
               <td className="px-3 py-2">1:{s.rr}</td>
               <td className="px-3 py-2 text-muted-foreground">{s.bodyRatioLegin !== undefined && s.bodyRatioLegout !== undefined ? gradeBody(Math.min(s.bodyRatioLegin, s.bodyRatioLegout)) : "—"}</td>
-              <td className="px-3 py-2"><Badge variant={s.status === "FILLED" ? "default" : "secondary"}>{s.status}</Badge>{s.note && <div className="mt-1 max-w-64 whitespace-normal text-bear">{s.note}</div>}</td>
+              <td className="px-3 py-2"><Badge variant={s.status === "FILLED" ? "default" : "secondary"}>{s.status}</Badge>{s.note && <div className={`mt-1 max-w-64 whitespace-normal ${s.status === "REJECTED" ? "text-bear" : ["ACCEPTED", "FILLED", "PARTIALLY_FILLED"].includes(s.status) ? "text-bull" : "text-muted-foreground"}`}>{s.note}</div>}</td>
             </tr>); })}
         </tbody>
       </table>

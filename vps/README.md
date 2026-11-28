@@ -25,3 +25,26 @@ sudo ufw allow 22 && sudo ufw allow 8000 && sudo ufw enable
 
 ## Watchlist from the dashboard
 Pick tickers/timeframes in "Symbols & Timeframes" and press **Save & apply to VPS**. The API writes `config.yaml` (shared with the engine) and the engine restarts itself within seconds. First time only: `git pull && docker compose up -d --build`.
+
+## Broker order validation and status
+- Volume is calculated in the broker's native cents using `lotSize`, rounded **down** to `stepVolume`, and checked against `minVolume`/`maxVolume`. Below-minimum orders are rejected locally; configured lots are never automatically increased.
+- Zero-width boring zones are rejected by both detectors. Orders are also checked after broker precision rounding, against recent bid/ask and the symbol's published stop/target distances. Invalid entries are not moved and stops are not widened.
+- `SUBMITTING` means awaiting confirmation. `ACCEPTED` requires a broker order ID; `FILLED`/`PARTIALLY_FILLED` require the corresponding broker event and do not mean the position is still open. Rejection notes contain the broker error or the local validation reason.
+- Timeouts/disconnections become `UNKNOWN`, not `SENT` or `REJECTED`, because an order might have reached the broker. Never automatically retry these; check cTrader first. Old unconfirmed `SENT` records become `UNKNOWN` on engine restart, without resubmitting them.
+- Detailed engine logs include submitted volume, prices, signal ID and broker order ID. Original signal prices remain the detected zone, while logs show broker-rounded submitted prices.
+
+Update this order-fix release from the repository root (back up local `vps/config.yaml` changes before pulling if Git reports a conflict):
+```bash
+cd /opt/trading-bot
+git pull
+cd vps
+docker compose up -d --build engine
+docker compose logs -f engine
+```
+Press Ctrl+C to leave the logs; the engine keeps running. This release changes the engine only, so the API does not need rebuilding if its existing `/rejections` update is already deployed.
+
+Offline regression tests (from `vps/`, with `requirements.txt` installed):
+```bash
+python -m unittest app.test_orders app.test_engine_orders -v
+```
+Tests use real protocol messages with fake broker transport/storage; they do not place trades.
