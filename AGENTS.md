@@ -37,3 +37,7 @@ use the editor.
 - Setups that pass Legin + Boring but fail a later rule are recorded as rejections (evaluateAt in patterns.ts / evaluate in patterns.py, rejections table, GET /rejections) and shown in the Detected Trades tab, so failed detections are explainable; the dashboard treats a missing /rejections endpoint as empty for older VPS builds.
 - Keep broker-unit sizing, precision/stop validation and acknowledgement decoding in vps/app/orders.py; never increase configured lots, move base-zone prices, or retry uncertain submissions automatically, because those actions change trading risk or can create duplicate orders.
 - Mark orders accepted/filled only on explicit cTrader execution events with a broker order ID; preserve rejection reasons and mark lost confirmations unknown so a transport response is never presented as a trade.
+- Scanner cells return to green SCANNING as soon as a signal has a final broker answer (BROKER_FINAL_STATUSES in src/lib/vps-connection.ts), so finished orders never look like live setups.
+- Live PnL: engine reconciles positions and marks them to the latest tick into the positions table (vps/app/positions.py, GET /positions); the dashboard polls it every second and labels PnL as quote currency because the engine does no account-currency conversion.
+- Trade size (volume_lots) is applied by the engine without restart (LIVE_KEYS in engine.watch_config); other config changes still restart it.
+

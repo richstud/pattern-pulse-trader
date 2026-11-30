@@ -8,11 +8,12 @@ from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAApplicationAuthReq, ProtoOAAccountAuthReq, ProtoOASymbolsListReq,
     ProtoOASymbolByIdReq, ProtoOAGetTrendbarsReq, ProtoOANewOrderReq, ProtoOAErrorRes,
     ProtoOAGetAccountListByAccessTokenReq, ProtoOASubscribeSpotsReq, ProtoOASpotEvent,
-    ProtoOAOrderErrorEvent, ProtoOAExecutionEvent)
+    ProtoOAOrderErrorEvent, ProtoOAExecutionEvent, ProtoOAReconcileReq)
 from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOATrendbarPeriod, ProtoOAOrderType, ProtoOATradeSide
 from . import db
 from .patterns import evaluate, MAX_BORING, MAX_LEGOUT
 from .orders import order_volume, order_prices, order_outcome
+from .positions import floating_pnl, position_rows, bar_start, bar_end
 
 os.makedirs("logs", exist_ok=True)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
@@ -22,19 +23,31 @@ log = logging.getLogger("engine")
 CFG = yaml.safe_load(open("config.yaml"))
 CFG_MTIME = os.path.getmtime("config.yaml")
 
+LIVE_KEYS = ("volume_lots",)  # applied without a restart
+
 def watch_config():
-    """Exit when the dashboard saves a new watchlist; Docker restarts the engine with it."""
-    if os.path.getmtime("config.yaml") != CFG_MTIME:
-        log.info("config.yaml changed - restarting engine to apply new watchlist")
-        reactor.stop()
-        os._exit(0)
+    """Apply a new trade size in place; restart (Docker brings the engine back) for scan changes."""
+    global CFG_MTIME
+    if os.path.getmtime("config.yaml") == CFG_MTIME:
+        return
+    CFG_MTIME = os.path.getmtime("config.yaml")
+    new = yaml.safe_load(open("config.yaml"))
+    if {k: v for k, v in new.items() if k not in LIVE_KEYS} == {k: v for k, v in CFG.items() if k not in LIVE_KEYS}:
+        for k in LIVE_KEYS:
+            if k in new:
+                CFG[k] = new[k]
+        log.info("trade size now %s lots (applies to the next order)", CFG.get("volume_lots"))
+        return
+    log.info("config.yaml changed - restarting engine to apply new watchlist")
+    reactor.stop()
+    os._exit(0)
 ENV = os.environ.get("CTRADER_ENV", "demo").lower()
 HOST = EndPoints.PROTOBUF_LIVE_HOST if ENV == "live" else EndPoints.PROTOBUF_DEMO_HOST
 ACC = int(os.environ["CTRADER_ACCOUNT_ID"])
 AUTO = os.environ.get("AUTO_EXECUTE", "false").lower() == "true"
 
 NATIVE = {"M1": 1, "M2": 2, "M3": 3, "M4": 4, "M5": 5, "M10": 10, "M15": 15, "M30": 30,
-          "H1": 60, "H4": 240, "H12": 720, "D1": 1440, "W1": 10080}
+          "H1": 60, "H4": 240, "H12": 720, "D1": 1440, "W1": 10080, "MN1": 43200}  # MN1 bars follow calendar months
 CUSTOM = {"M45": 45, "M75": 75, "M125": 125, "H2": 120}  # built from M1 bars
 SECONDS = {"S1": 1, "S5": 5, "S10": 10, "S15": 15, "S30": 30, "S45": 45}
 # Every timeframe (seconds and minutes) is built live from ticks; length in seconds.
@@ -46,7 +59,9 @@ cur_bar = {}       # (sym, tf) -> bar being built
 last_px = {}       # sym -> last bid
 quotes = {}        # sym -> separately timestamped bid/ask (for order validation only)
 pending_orders = {}  # clientMsgId -> signal id; never automatically retry an uncertain submission
-by_symbol_id = {}  # symbolId -> name
+by_symbol_id = {}  # symbolId -> name (watchlist symbols)
+all_names = {}     # symbolId -> name (every account symbol, for positions)
+open_positions = {}  # positionId -> broker position snapshot
 MAX_TICK_BARS = 200
 
 client = Client(HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
@@ -149,6 +164,7 @@ def load_symbols():
     def got(m):
         m = check(m)
         ids = {s.symbolName: s.symbolId for s in m.symbol}
+        all_names.clear(); all_names.update({v: k for k, v in ids.items()})
         mapping = resolve(CFG["watchlist"], ids)
         found = {}
         for w, real in mapping.items():
@@ -226,7 +242,7 @@ def queue_seeds():
                 continue
             mins = secs // 60
             base = tf if tf in NATIVE else SEED_BASE.get(tf, "M1")
-            start = now // (secs * 1000) * secs * 1000  # start of the open bar
+            start = bar_start(tf, secs, now)  # start of the open bar
             req = ProtoOAGetTrendbarsReq(ctidTraderAccountId=ACC, symbolId=symbols[sym]["id"],
                 period=ProtoOATrendbarPeriod.Value(base),
                 fromTimestamp=start - secs * 1000 * SEED_BARS, toTimestamp=start)
@@ -282,7 +298,7 @@ def on_tick(sym, price, ts_ms):
         if not secs:
             continue
         key = (sym, tf)
-        start = ts_ms // (secs * 1000) * secs * 1000
+        start = bar_start(tf, secs, ts_ms)
         b = cur_bar.get(key)
         if b and b["t"] != start:
             close_bar(key)
@@ -311,12 +327,14 @@ def flush_bars():
     """Close bars whose time has passed even if no new tick arrived."""
     now = int(time.time() * 1000)
     for key, b in list(cur_bar.items()):
-        if now >= b["t"] + TF_SECS[key[1]] * 1000:
+        if now >= bar_end(key[1], TF_SECS[key[1]], b["t"]):
             close_bar(key)
 
 def on_message(_, msg):
     if msg.payloadType in (ProtoOAExecutionEvent().payloadType, ProtoOAOrderErrorEvent().payloadType):
         handle_order_message(msg)
+        if msg.payloadType == ProtoOAExecutionEvent().payloadType:
+            reactor.callLater(0.5, reconcile)  # fills/closes change open positions
         return
     if msg.payloadType != ProtoOASpotEvent().payloadType:
         return
@@ -440,6 +458,39 @@ def place(sig_id, sym, s):
         pending_orders.pop(request_id, None)
         update_order(sig_id, "unknown", f"Submission interrupted: {e}; check cTrader before retrying")
 
+def reconcile():
+    """Pull open positions (entry, swap, commission) from cTrader."""
+    if not ready:
+        return
+    def got(m):
+        try:
+            res = check(m)
+        except RuntimeError as e:
+            log.warning("reconcile failed: %s", e); return
+        open_positions.clear()
+        open_positions.update(position_rows(res.position, all_names, symbols))
+    send(ProtoOAReconcileReq(ctidTraderAccountId=ACC)).addCallbacks(got, lambda f: None)
+
+def publish_positions():
+    """Write open positions with PnL marked to the latest tick (bid for BUY, ask for SELL)."""
+    if not ready:
+        return
+    rows = []
+    for p in open_positions.values():
+        px, pnl = floating_pnl(p["side"], p["entry"], p["volume_cents"], quotes.get(p["symbol"]))
+        rows.append((p["position_id"], p["symbol"], p["side"], p["lots"], p["entry"], p["sl"], p["tp"], px, pnl,
+                     p["swap"], p["commission"], p["label"], p["comment"], p["opened_at"]))
+    try:
+        with db.conn() as c:
+            with c.transaction():
+                c.execute("delete from positions")
+                for row in rows:
+                    c.execute("""insert into positions (position_id,symbol,side,lots,entry,sl,tp,current_price,pnl,
+                        swap,commission,label,comment,opened_at,updated_at) values
+                        (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,now())""", row)
+    except Exception as e:
+        log.warning("positions write failed: %s", e)
+
 if __name__ == "__main__":
     db.init()
     with db.conn() as c:
@@ -454,5 +505,7 @@ if __name__ == "__main__":
     task.LoopingCall(drain).start(0.2)
     task.LoopingCall(flush_bars).start(0.5)
     task.LoopingCall(watch_config).start(3.0)
+    task.LoopingCall(reconcile).start(5.0)
+    task.LoopingCall(publish_positions).start(1.0)
     task.LoopingCall(lambda: ready and beat(True, f"{len(symbols)} symbols, auto_execute={AUTO}")).start(30.0)
     reactor.run()

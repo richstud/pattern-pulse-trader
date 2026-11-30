@@ -30,9 +30,13 @@ export function signalExpired(time: number, now = Date.now()): boolean {
   return now - time >= SIGNAL_MAX_AGE_MS;
 }
 
-export function scannerState(healthy: boolean, running: boolean, pattern?: string, signalTime?: number, now = Date.now()): string {
+/** Broker answers that end a signal's life on the scanner grid (the Signals table keeps the row). */
+export const BROKER_FINAL_STATUSES = new Set(["ACCEPTED", "REJECTED", "CANCELLED", "FILLED", "PARTIALLY_FILLED", "EXPIRED"]);
+
+export function scannerState(healthy: boolean, running: boolean, pattern?: string, signalTime?: number, now = Date.now(), status?: string): string {
   if (!healthy) return "OFFLINE";
   if (!running) return "PAUSED";
+  if (pattern && status && BROKER_FINAL_STATUSES.has(status.toUpperCase())) return "SCANNING";
   if (pattern && signalTime !== undefined && signalExpired(signalTime, now)) return "SCANNING";
   return pattern ?? "SCANNING";
 }
@@ -50,6 +54,7 @@ export function startVpsPolling<T>(options: {
   read: (signal: AbortSignal) => Promise<T>;
   onResult: (result: T) => void;
   onError: (error: unknown, aborted: boolean) => void;
+  intervalMs?: number;
 }) {
   let disposed = false;
   let controller: AbortController | undefined;
@@ -65,7 +70,7 @@ export function startVpsPolling<T>(options: {
       if (!disposed) options.onError(error, request.signal.aborted);
     } finally {
       clearTimeout(timeout);
-      if (!disposed) timer = setTimeout(poll, 5_000);
+      if (!disposed) timer = setTimeout(poll, options.intervalMs ?? 5_000);
     }
   }
   void poll();

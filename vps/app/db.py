@@ -20,6 +20,12 @@ create table if not exists rejections (
   tr_legin double precision, atr_legin double precision, reason text not null,
   unique (symbol, timeframe, legin_ts)
 );
+create table if not exists positions (
+  position_id text primary key, symbol text not null, side text not null, lots double precision,
+  entry double precision, sl double precision, tp double precision,
+  current_price double precision, pnl double precision, swap double precision, commission double precision,
+  label text, comment text, opened_at timestamptz, updated_at timestamptz default now()
+);
 create table if not exists heartbeat (
   id int primary key default 1, updated_at timestamptz default now(),
   connected boolean, env text, account_id text, detail text

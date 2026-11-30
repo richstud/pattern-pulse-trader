@@ -28,6 +28,20 @@ describe("timeframeCode", () => {
     expect(timeframeCode("1 D")).toBe("D1");
   });
   it("rejects timeframes the engine cannot scan", () => {
-    expect(timeframeCode("1 MN")).toBeNull();
+    expect(timeframeCode("7 MIN")).toBeNull();
+  });
+});
+
+describe("monthly timeframe and PnL totals", () => {
+  it("maps the cTrader monthly period both ways", async () => {
+    const { timeframeCode, timeframeLabel } = await import("./vps-feed");
+    expect(timeframeCode("1 MN")).toBe("MN1");
+    expect(timeframeLabel("MN1")).toBe("1 MN");
+  });
+  it("adds swap and commission to floating PnL and skips unpriced positions", async () => {
+    const { pnlTotals } = await import("./vps-feed");
+    const base = { symbol: "XAUUSD", side: "BUY" as const, lots: 0.1, entry: 1, sl: null, tp: null, current: 1, algo: true, pattern: "DBR", openedAt: null, updatedAt: null };
+    const r = pnlTotals([{ ...base, id: "1", pnl: 50, swap: -1, commission: -0.5 }, { ...base, id: "2", pnl: null, swap: 0, commission: 0 }]);
+    expect(r).toEqual({ net: 48.5, priced: 1, unpriced: 1 });
   });
 });

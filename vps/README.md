@@ -26,6 +26,11 @@ sudo ufw allow 22 && sudo ufw allow 8000 && sudo ufw enable
 ## Watchlist from the dashboard
 Pick tickers/timeframes in "Symbols & Timeframes" and press **Save & apply to VPS**. The API writes `config.yaml` (shared with the engine) and the engine restarts itself within seconds. First time only: `git pull && docker compose up -d --build`.
 
+## Trade size and live PnL
+- `PUT /config/volume` (dashboard: Symbols & Timeframes → Trade size) sets `volume_lots`; the engine applies it to the next order without restarting. Broker min/step are still enforced and size is never raised.
+- The engine reconciles open positions with cTrader every 5 s (and right after fills) and writes them to the `positions` table every second, marked to the latest tick (BUY at bid, SELL at ask). `GET /positions` serves them; PnL is in each symbol's quote currency, plus swap and commission.
+- `MN1` (monthly) is supported; its bars follow calendar months.
+
 ## Broker order validation and status
 - Volume is calculated in the broker's native cents using `lotSize`, rounded **down** to `stepVolume`, and checked against `minVolume`/`maxVolume`. Below-minimum orders are rejected locally; configured lots are never automatically increased.
 - Zero-width boring zones are rejected by both detectors. Orders are also checked after broker precision rounding, against recent bid/ask and the symbol's published stop/target distances. Invalid entries are not moved and stops are not widened.
@@ -45,6 +50,6 @@ Press Ctrl+C to leave the logs; the engine keeps running. This release changes t
 
 Offline regression tests (from `vps/`, with `requirements.txt` installed):
 ```bash
-python -m unittest app.test_orders app.test_engine_orders -v
+python -m unittest app.test_orders app.test_engine_orders app.test_positions -v
 ```
 Tests use real protocol messages with fake broker transport/storage; they do not place trades.

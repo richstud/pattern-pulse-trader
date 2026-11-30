@@ -90,3 +90,13 @@ describe("signal aging", () => {
     expect(scannerState(true, true, "RBR", t, t + SIGNAL_MAX_AGE_MS)).toBe("SCANNING");
   });
 });
+
+describe("broker answer resets the scanner cell", () => {
+  const t = Date.parse("2026-11-30T04:00:00Z");
+  it("returns to SCANNING as soon as the broker accepts, rejects or cancels", () => {
+    for (const status of ["ACCEPTED", "REJECTED", "CANCELLED", "FILLED"]) expect(scannerState(true, true, "RBD", t, t + 1000, status)).toBe("SCANNING");
+  });
+  it("keeps the pattern while the order still awaits the broker", () => {
+    expect(scannerState(true, true, "RBD", t, t + 1000, "SUBMITTING")).toBe("RBD");
+  });
+});

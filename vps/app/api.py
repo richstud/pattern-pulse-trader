@@ -44,12 +44,22 @@ def rejections(limit: int = 100):
         cols = [d.name for d in cur.description]
         return [dict(zip(cols, row)) | {"created_at": row[1].isoformat()} for row in cur.fetchall()]
 
+@app.get("/positions", dependencies=[Depends(auth)])
+def positions():
+    """Open broker positions with floating PnL marked to the latest tick (quote currency)."""
+    with db.conn() as c:
+        cur = c.execute("""select position_id, symbol, side, lots, entry, sl, tp, current_price, pnl, swap,
+            commission, label, comment, opened_at, updated_at from positions order by opened_at desc nulls last""")
+        cols = [d.name for d in cur.description]
+        return [dict(zip(cols, row)) | {"opened_at": row[13].isoformat() if row[13] else None,
+                "updated_at": row[14].isoformat() if row[14] else None} for row in cur.fetchall()]
+
 @app.get("/config", dependencies=[Depends(auth)])
 def config():
     return yaml.safe_load(open("config.yaml"))
 
 ALLOWED_TF = {"S1","S5","S10","S15","S30","S45","M1","M2","M3","M4","M5","M10","M15","M30","M45","M75","M125",
-              "H1","H2","H4","H12","D1","W1"}
+              "H1","H2","H4","H12","D1","W1","MN1"}
 SYMBOL_RE = re.compile(r"^[A-Za-z0-9._#-]{1,20}$")
 
 @app.put("/config/watchlist", dependencies=[Depends(auth)])
@@ -81,3 +91,15 @@ def save_atr(atr_period: int = Body(..., embed=True)):
     with open("config.yaml", "w") as f:
         yaml.safe_dump(cfg, f, sort_keys=False, default_flow_style=None)
     return {"ok": True, "atr_period": atr_period}
+
+
+@app.put("/config/volume", dependencies=[Depends(auth)])
+def save_volume(volume_lots: float = Body(..., embed=True)):
+    """Set the trade size in lots. The engine applies it to the next order without restarting."""
+    if not 0.01 <= volume_lots <= 100:
+        raise HTTPException(400, "trade size must be between 0.01 and 100 lots")
+    cfg = yaml.safe_load(open("config.yaml"))
+    cfg["volume_lots"] = round(volume_lots, 2)
+    with open("config.yaml", "w") as f:
+        yaml.safe_dump(cfg, f, sort_keys=False, default_flow_style=None)
+    return {"ok": True, "volume_lots": cfg["volume_lots"]}

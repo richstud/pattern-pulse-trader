@@ -5,7 +5,32 @@ const heartbeatSchema = z.object({
   connected: z.boolean(), updated_at: z.string().optional(), env: z.enum(["demo", "live"]).optional(),
   account_id: z.union([z.string(), z.number()]).optional(), detail: z.string(),
 });
-const configSchema = z.object({ watchlist: z.record(z.array(z.string())), reward_risk: z.number().optional(), atr_period: z.number().optional() });
+const configSchema = z.object({ watchlist: z.record(z.array(z.string())), reward_risk: z.number().optional(), atr_period: z.number().optional(), volume_lots: z.number().optional() });
+const num = z.coerce.number().nullable();
+const positionSchema = z.object({
+  position_id: z.string(), symbol: z.string(), side: z.enum(["BUY", "SELL"]), lots: num, entry: num, sl: num, tp: num,
+  current_price: num, pnl: num, swap: num, commission: num, label: z.string().nullable(), comment: z.string().nullable(),
+  opened_at: z.string().nullable(), updated_at: z.string().nullable(),
+});
+/** An open broker position; pnl is gross floating PnL in the symbol's quote currency, marked to the latest tick. */
+export type Position = { id: string; symbol: string; side: "BUY" | "SELL"; lots: number | null; entry: number | null; sl: number | null; tp: number | null; current: number | null; pnl: number | null; swap: number; commission: number; algo: boolean; pattern: string; openedAt: number | null; updatedAt: number | null };
+/** Net = floating price PnL + swap + commission. Positions without a live quote are left out and counted. */
+export function pnlTotals(positions: Position[]) {
+  let net = 0, priced = 0;
+  for (const p of positions) if (p.pnl !== null) { net += p.pnl + p.swap + p.commission; priced += 1; }
+  return { net, priced, unpriced: positions.length - priced };
+}
+export async function readPositions(base: string, key: string, signal: AbortSignal): Promise<Position[]> {
+  const root = apiBase(base, window.location.origin);
+  const response = await fetch(root + "positions", { headers: { "X-API-Key": key.trim() }, signal, cache: "no-store", credentials: "omit", redirect: "error" });
+  if (response.status === 404) throw new Error("Live PnL needs the latest VPS version. Run git pull and docker compose up -d --build on the VPS.");
+  if (!response.ok) throw new Error(`Positions request failed (${response.status}).`);
+  return z.array(positionSchema).parse(await response.json()).map((r) => ({
+    id: r.position_id, symbol: r.symbol, side: r.side, lots: r.lots, entry: r.entry, sl: r.sl, tp: r.tp, current: r.current_price,
+    pnl: r.pnl, swap: r.swap ?? 0, commission: r.commission ?? 0, algo: r.label === "LBL", pattern: r.comment ?? "",
+    openedAt: r.opened_at ? Date.parse(r.opened_at) : null, updatedAt: r.updated_at ? Date.parse(r.updated_at) : null,
+  }));
+}
 const signalSchema = z.object({
   id: z.number(), created_at: z.string(), symbol: z.string(), timeframe: z.string(),
   code: z.enum(["RBR", "DBR", "DBD", "RBD"]), side: z.enum(["BUY", "SELL"]),
@@ -24,6 +49,7 @@ export type DisplaySignal = Omit<Signal, "status" | "legoutIndex" | "bodyRatioLe
   status: string; legoutIndex?: 1 | 2 | 3; bodyRatioLegin?: number; bodyRatioLegout?: number; note?: string;
 };
 export function timeframeLabel(tf: string): string {
+  if (tf === "MN1") return "1 MN";
   const match = /^([SMHDW])(\d+)$/.exec(tf);
   if (!match) return tf;
   const units: Record<string, string> = { S: "SEC", M: "MIN", H: "HR", D: "D", W: "WK" };
@@ -72,11 +98,12 @@ export async function readVps(base: string, key: string, signal: AbortSignal) {
     legoutCount: row.legout_count ?? 0, trLegin: row.tr_legin ?? undefined, atrLegin: row.atr_legin ?? undefined,
     reason: row.reason, time: Date.parse(row.created_at),
   }));
-  return { heartbeat, watchlist, signals, atrPeriod, rejections };
+  return { heartbeat, watchlist, signals, atrPeriod, rejections, volumeLots: parsedConfig.volume_lots ?? null };
 }
-const SUPPORTED = new Set(["S1","S5","S10","S15","S30","S45","M1","M2","M3","M4","M5","M10","M15","M30","M45","M75","M125","H1","H2","H4","H12","D1","W1"]);
+const SUPPORTED = new Set(["S1","S5","S10","S15","S30","S45","M1","M2","M3","M4","M5","M10","M15","M30","M45","M75","M125","H1","H2","H4","H12","D1","W1","MN1"]);
 /** "15 SEC" -> "S15", "1 HR" -> "H1"; null when the VPS engine cannot scan that timeframe. */
 export function timeframeCode(label: string): string | null {
+  if (label.trim() === "1 MN") return "MN1";
   const m = /^(\d+) (SEC|MIN|HR|D|WK|W)$/.exec(label.trim());
   if (!m) return null;
   const unit: Record<string, string> = { SEC: "S", MIN: "M", HR: "H", D: "D", WK: "W", W: "W" };
@@ -112,5 +139,18 @@ export async function saveAtrPeriod(base: string, key: string, atrPeriod: number
   });
   if (response.status === 401) throw new Error("API key rejected.");
   if (response.status === 404 || response.status === 405) throw new Error("Your VPS is on an older version. Run git pull and docker compose up -d --build api on the VPS.");
+  if (!response.ok) throw new Error(`Save failed (${response.status}).`);
+}
+
+/** Trade size per order in lots; the VPS applies it to the next order without restarting. */
+export async function saveVolume(base: string, key: string, lots: number) {
+  if (!Number.isFinite(lots) || lots < 0.01 || lots > 100) throw new Error("Trade size must be between 0.01 and 100 lots.");
+  const root = apiBase(base, window.location.origin);
+  const response = await fetch(root + "config/volume", {
+    method: "PUT", headers: { "X-API-Key": key.trim(), "Content-Type": "application/json" },
+    body: JSON.stringify({ volume_lots: Math.round(lots * 100) / 100 }), credentials: "omit", redirect: "error",
+  });
+  if (response.status === 401) throw new Error("API key rejected.");
+  if (response.status === 404 || response.status === 405) throw new Error("Your VPS is on an older version. Run git pull and docker compose up -d --build on the VPS.");
   if (!response.ok) throw new Error(`Save failed (${response.status}).`);
 }

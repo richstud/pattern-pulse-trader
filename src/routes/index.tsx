@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { scanLatest, rejectionsLatest, gradeBody, type Candle, type Signal } from "@/lib/patterns";
 import { SYMBOLS, SYMBOL_GROUPS, TIMEFRAMES, MAX_SYMBOLS, MAX_TIMEFRAMES, seedCandles, advance, digits } from "@/lib/mock-feed";
-import { readVps, saveWatchlist, saveAtrPeriod, timeframeCode, heartbeatFresh, timeframeLabel, type Heartbeat, type DisplaySignal, type DisplayRejection } from "@/lib/vps-feed";
+import { readVps, readPositions, pnlTotals, saveVolume, type Position, saveWatchlist, saveAtrPeriod, timeframeCode, heartbeatFresh, timeframeLabel, type Heartbeat, type DisplaySignal, type DisplayRejection } from "@/lib/vps-feed";
 import { deployFiles } from "@/lib/deploy-files";
 import { CONNECTION_STORAGE_KEY, restoreConnection, rememberConnection, connectionIssue, scannerState, formatSignalTime, reportFailure, startVpsPolling } from "@/lib/vps-connection";
 
@@ -52,6 +52,20 @@ function Dashboard() {
   const [dirty, setDirty] = useState(false);
   const [saveMsg, setSaveMsg] = useState("");
   const [saving, setSaving] = useState(false);
+  const [positions, setPositions] = useState<Position[]>([]);
+  const [positionsError, setPositionsError] = useState("");
+  const [volumeLots, setVolumeLots] = useState<number | null>(null);
+  const [lotsInput, setLotsInput] = useState("");
+  const [lotsMsg, setLotsMsg] = useState("");
+  const [savingLots, setSavingLots] = useState(false);
+  const saveLots = async () => {
+    if (!activeConnection) { setLotsMsg("Connect to the VPS first (VPS Connection tab)."); return; }
+    const lots = Number(lotsInput);
+    setSavingLots(true); setLotsMsg("");
+    try { await saveVolume(activeConnection.url, activeConnection.key, lots); setVolumeLots(Math.round(lots * 100) / 100); setLotsMsg("Saved. The next order uses this size."); }
+    catch (e) { setLotsMsg(e instanceof Error ? e.message : "Save failed."); }
+    finally { setSavingLots(false); }
+  };
   useEffect(() => {
     // Show what the VPS is scanning in the picker, unless the user has unsaved edits.
     if (settings.mock || dirty || !Object.keys(serverWatchlist).length) return;
@@ -104,7 +118,8 @@ function Dashboard() {
       read: signal => readVps(activeConnection.url, activeConnection.key, signal),
       onResult: result => {
         latestHeartbeat.current = result.heartbeat; failures = 0;
-        setHeartbeat(result.heartbeat); setServerWatchlist(result.watchlist); setSettings((cur) => cur.atrPeriod === result.atrPeriod ? cur : { ...cur, atrPeriod: result.atrPeriod });
+        setHeartbeat(result.heartbeat); setServerWatchlist(result.watchlist);
+        if (result.volumeLots !== null) { setVolumeLots(result.volumeLots); setLotsInput((v) => v === "" ? String(result.volumeLots) : v); } setSettings((cur) => cur.atrPeriod === result.atrPeriod ? cur : { ...cur, atrPeriod: result.atrPeriod });
         if (running) { setSignals(result.signals); setRejections(result.rejections); }
         setLastRead(Date.now()); setClock(Date.now()); setConnectionError("");
         setConn(heartbeatFresh(result.heartbeat) ? "connected" : "error");
@@ -124,6 +139,17 @@ function Dashboard() {
       },
     });
   }, [activeConnection, settings.mock, running, refresh]);
+
+  useEffect(() => {
+    // Live PnL: the VPS marks positions to every tick; read the snapshot every second.
+    if (settings.mock || !activeConnection) { setPositions([]); return; }
+    return startVpsPolling({
+      read: (signal) => readPositions(activeConnection.url, activeConnection.key, signal),
+      onResult: (rows) => { setPositions(rows); setPositionsError(""); },
+      onError: (error, aborted) => { if (!aborted) setPositionsError(error instanceof Error ? error.message : "Could not read positions."); },
+      intervalMs: 1_000,
+    });
+  }, [activeConnection, settings.mock]);
 
   useEffect(() => {
     if (settings.mock || !activeConnection) return;
@@ -201,6 +227,7 @@ function Dashboard() {
         <TabsList className="h-auto flex-wrap justify-start gap-1">
           <TabsTrigger value="scanner">Scanner</TabsTrigger>
           <TabsTrigger value="signals">Signals & Orders</TabsTrigger>
+          <TabsTrigger value="positions">Positions & PnL</TabsTrigger>
           <TabsTrigger value="detected">Detected Trades</TabsTrigger>
           <TabsTrigger value="rules">Rules</TabsTrigger>
           <TabsTrigger value="setup">Symbols & Timeframes</TabsTrigger>
@@ -233,8 +260,11 @@ function Dashboard() {
               </tbody>
             </table>
           </div>
+          {!settings.mock && <PositionsPanel positions={positions} error={positionsError} compact />}
           <SignalTable signals={signals.slice(0, 8)} />
         </TabsContent>
+
+        <TabsContent value="positions" className="mt-4">{settings.mock ? <p className="rounded-md border border-dashed border-border p-6 text-center text-sm text-muted-foreground">Live PnL comes from the VPS. Turn off simulated data and connect the VPS.</p> : <PositionsPanel positions={positions} error={positionsError} />}</TabsContent>
 
         <TabsContent value="signals" className="mt-4"><SignalTable signals={signals} /></TabsContent>
 
@@ -251,6 +281,16 @@ function Dashboard() {
         </TabsContent>
 
         <TabsContent value="setup" className="mt-4 grid gap-6 md:grid-cols-2">
+          {!settings.mock && <section className="md:col-span-2 rounded-md border border-border bg-card p-4">
+            <h2 className="mb-1 font-semibold">Trade size</h2>
+            <p className="mb-3 text-xs text-muted-foreground">Lots per order placed by the scanner. Current on VPS: <span className="font-mono">{volumeLots ?? "—"}</span> lots. Applies to the next order; the scanner keeps running. The broker's minimum and step are checked, and size is never increased automatically.</p>
+            <div className="flex flex-wrap items-end gap-2">
+              <div className="space-y-1"><Label htmlFor="trade-lots">Lots</Label><Input id="trade-lots" type="number" min={0.01} max={100} step={0.01} value={lotsInput} onChange={(e) => setLotsInput(e.target.value)} className="w-28 font-mono" /></div>
+              {[0.01, 0.1, 1].map((d) => <Button key={d} variant="outline" size="sm" onClick={() => setLotsInput((v) => String(Math.min(100, Math.round(((Number(v) || 0) + d) * 100) / 100)))}>+{d}</Button>)}
+              <Button onClick={saveLots} disabled={savingLots || !activeConnection || !lotsInput}>{savingLots ? "Saving…" : "Save trade size"}</Button>
+            </div>
+            {lotsMsg && <p role="status" className="mt-2 text-sm">{lotsMsg}</p>}
+          </section>}
           {!settings.mock && <div className="md:col-span-2 rounded-md border border-border bg-card p-4"><div className="mb-2 flex flex-wrap items-center justify-between gap-3"><h2 className="font-semibold">{liveHealthy ? "VPS is scanning" : "VPS scanning not confirmed"} · {pairs.length} feeds</h2><Button onClick={applyToVps} disabled={saving || !activeConnection}>{saving ? "Saving…" : "Save & apply to VPS"}</Button></div>
             <p className="mb-3 text-xs text-muted-foreground">{dirty ? "You have unsaved changes below." : "Pick tickers and timeframes below, then press Save & apply."} Second timeframes start empty and need a few minutes of live ticks.</p>
             {saveMsg && <p role="status" className="mb-2 text-sm">{saveMsg}</p>}
@@ -342,18 +382,57 @@ function Dashboard() {
 }
 
 function Cell({ candles, sig, live, healthy, running }: { candles?: Candle[] | undefined; sig?: DisplaySignal | undefined; live: boolean; healthy: boolean; running: boolean }) {
-  const state = scannerState(live ? healthy : true, running, sig?.type, sig?.time);
-  const fresh = (!live || healthy) && sig && Date.now() - sig.time < 15000;
+  const state = scannerState(live ? healthy : true, running, sig?.type, sig?.time, Date.now(), sig?.status);
+  const fresh = (!live || healthy) && sig && state !== "SCANNING" && Date.now() - sig.time < 15000;
   const pts = candles?.slice(-30) ?? [];
   const lo = Math.min(...pts.map((c) => c.l)), hi = Math.max(...pts.map((c) => c.h));
   const path = pts.map((c, i) => `${(i / 29) * 100},${30 - ((c.c - lo) / (hi - lo || 1)) * 28 - 1}`).join(" ");
   return (
     <td className={`border-l border-border px-1 py-1 text-center ${fresh ? (sig?.side === "BUY" ? "bg-bull/15" : "bg-bear/15") : ""}`}>
       {!live && <svg viewBox="0 0 100 30" className="h-6 w-full min-w-16" preserveAspectRatio="none"><polyline points={path} fill="none" stroke="currentColor" strokeWidth="1.2" className="text-muted-foreground" vectorEffect="non-scaling-stroke" /></svg>}
-      <div className={`flex min-h-10 min-w-24 items-center justify-center gap-1 whitespace-nowrap text-[10px] ${state === "OFFLINE" ? "text-bear" : state === "PAUSED" ? "text-muted-foreground" : sig?.side === "SELL" ? "text-bear" : "text-bull"}`}>
+      <div className={`flex min-h-10 min-w-24 items-center justify-center gap-1 whitespace-nowrap text-[10px] ${state === "OFFLINE" ? "text-bear" : state === "PAUSED" ? "text-muted-foreground" : state !== "SCANNING" && sig?.side === "SELL" ? "text-bear" : "text-bull"}`}>
         {state === "SCANNING" && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-bull motion-safe:animate-pulse" />}{state}
       </div>
     </td>
+  );
+}
+
+function money(v: number) { return `${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(2)}`; }
+
+function PositionsPanel({ positions, error, compact = false }: { positions: Position[]; error: string; compact?: boolean }) {
+  const { net, unpriced } = pnlTotals(positions);
+  const updated = positions.reduce((m, p) => Math.max(m, p.updatedAt ?? 0), 0);
+  return (
+    <section className="space-y-3" aria-label="Open positions">
+      <div className="flex flex-wrap items-center gap-4 rounded-md border border-border bg-card p-3">
+        <div><p className="text-xs text-muted-foreground">Open PnL (net)</p><p data-testid="open-pnl" className={`font-mono text-xl font-semibold ${net >= 0 ? "text-bull" : "text-bear"}`}>{positions.length ? money(net) : "0.00"}</p></div>
+        <div><p className="text-xs text-muted-foreground">Open positions</p><p className="font-mono text-xl">{positions.length}</p></div>
+        <p className="text-xs text-muted-foreground">Marked to the latest tick on the VPS (BUY at bid, SELL at ask), refreshed every second{updated ? ` · ${new Date(updated).toLocaleTimeString()}` : ""}. Shown in each symbol's quote currency (USD for gold, indices, crypto); cTrader shows the exact account-currency figure.{unpriced ? ` ${unpriced} position(s) have no live price yet.` : ""}</p>
+      </div>
+      {error && <p role="alert" className="text-sm text-bear">{error}</p>}
+      {!compact && !positions.length && !error && <p className="rounded-md border border-dashed border-border p-6 text-center text-sm text-muted-foreground">No open positions.</p>}
+      {positions.length > 0 && <div className="overflow-x-auto rounded-md border border-border">
+        <table className="w-full font-mono text-xs">
+          <thead className="bg-card text-muted-foreground"><tr>{["OPENED", "SYMBOL", "SOURCE", "SIDE", "LOTS", "ENTRY", "PRICE", "SL", "TP", "SWAP+COMM", "PnL"].map((h) => <th key={h} className="px-3 py-2 text-left">{h}</th>)}</tr></thead>
+          <tbody>
+            {positions.map((p) => { const d = digits(p.symbol); const total = p.pnl === null ? null : p.pnl + p.swap + p.commission; return (
+              <tr key={p.id} className="border-t border-border">
+                <td className="whitespace-nowrap px-3 py-2">{p.openedAt ? formatSignalTime(p.openedAt) : "—"}</td>
+                <td className="px-3 py-2 font-semibold">{p.symbol}</td>
+                <td className="px-3 py-2">{p.algo ? `Scanner ${p.pattern}` : "Manual"}</td>
+                <td className={`px-3 py-2 font-semibold ${p.side === "BUY" ? "text-bull" : "text-bear"}`}>{p.side}</td>
+                <td className="px-3 py-2">{p.lots ?? "—"}</td>
+                <td className="px-3 py-2">{p.entry?.toFixed(d) ?? "—"}</td>
+                <td className="px-3 py-2 text-primary">{p.current?.toFixed(d) ?? "—"}</td>
+                <td className="px-3 py-2 text-bear">{p.sl?.toFixed(d) ?? "—"}</td>
+                <td className="px-3 py-2 text-bull">{p.tp?.toFixed(d) ?? "—"}</td>
+                <td className="px-3 py-2">{money(p.swap + p.commission)}</td>
+                <td className={`px-3 py-2 font-semibold ${total === null ? "text-muted-foreground" : total >= 0 ? "text-bull" : "text-bear"}`}>{total === null ? "no price" : money(total)}</td>
+              </tr>); })}
+          </tbody>
+        </table>
+      </div>}
+    </section>
   );
 }
 
