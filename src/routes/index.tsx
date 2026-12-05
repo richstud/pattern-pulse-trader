@@ -8,9 +8,9 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { scanLatest, rejectionsLatest, gradeBody, type Candle, type Signal } from "@/lib/patterns";
+import { scanLatest, rejectionsLatest, gradeBody, tpMultipleFor, VOLUME_LABEL, type VolumeMode, type Candle, type Signal } from "@/lib/patterns";
 import { SYMBOLS, SYMBOL_GROUPS, TIMEFRAMES, MAX_SYMBOLS, MAX_TIMEFRAMES, seedCandles, advance, digits } from "@/lib/mock-feed";
-import { readVps, readPositions, pnlTotals, saveVolume, type Position, saveWatchlist, saveAtrPeriod, timeframeCode, heartbeatFresh, timeframeLabel, type Heartbeat, type DisplaySignal, type DisplayRejection } from "@/lib/vps-feed";
+import { readVps, readPositions, pnlTotals, saveVolume, type Position, saveWatchlist, saveAtrPeriod, saveTrading, timeframeSeconds, DEFAULT_TRADING, type TradingSettings, timeframeCode, heartbeatFresh, timeframeLabel, type Heartbeat, type DisplaySignal, type DisplayRejection } from "@/lib/vps-feed";
 import { deployFiles } from "@/lib/deploy-files";
 import { CONNECTION_STORAGE_KEY, restoreConnection, rememberConnection, connectionIssue, scannerState, formatSignalTime, reportFailure, startVpsPolling } from "@/lib/vps-connection";
 
@@ -58,6 +58,7 @@ function Dashboard() {
   const [lotsInput, setLotsInput] = useState("");
   const [lotsMsg, setLotsMsg] = useState("");
   const [savingLots, setSavingLots] = useState(false);
+  const [trading, setTrading] = useState<TradingSettings>(DEFAULT_TRADING);
   const saveLots = async () => {
     if (!activeConnection) { setLotsMsg("Connect to the VPS first (VPS Connection tab)."); return; }
     const lots = Number(lotsInput);
@@ -119,7 +120,7 @@ function Dashboard() {
       onResult: result => {
         latestHeartbeat.current = result.heartbeat; failures = 0;
         setHeartbeat(result.heartbeat); setServerWatchlist(result.watchlist);
-        if (result.volumeLots !== null) { setVolumeLots(result.volumeLots); setLotsInput((v) => v === "" ? String(result.volumeLots) : v); } setSettings((cur) => cur.atrPeriod === result.atrPeriod ? cur : { ...cur, atrPeriod: result.atrPeriod });
+        if (result.volumeLots !== null) { setVolumeLots(result.volumeLots); setLotsInput((v) => v === "" ? String(result.volumeLots) : v); } setTrading((cur) => JSON.stringify(cur) === JSON.stringify(result.trading) ? cur : result.trading); setSettings((cur) => cur.atrPeriod === result.atrPeriod ? cur : { ...cur, atrPeriod: result.atrPeriod });
         if (running) { setSignals(result.signals); setRejections(result.rejections); }
         setLastRead(Date.now()); setClock(Date.now()); setConnectionError("");
         setConn(heartbeatFresh(result.heartbeat) ? "connected" : "error");
@@ -168,9 +169,11 @@ function Dashboard() {
           const key = `${s}|${tf}`;
           const cur = advance(prev[key] ?? seedCandles(s), s);
           next[key] = cur;
-          for (const f of rejectionsLatest(cur, settings.rr, settings.atrPeriod))
+          const rr = tpMultipleFor(timeframeSeconds(tf), trading.tpFast, trading.tpSlow);
+          const opts = { ...trading, spread: 0 };
+          for (const f of rejectionsLatest(cur, rr, settings.atrPeriod, opts))
             failed.push({ ...f, id: `${key}|${f.leginTime}|rej`, symbol: s, tf, time: Date.now() });
-          const r = scanLatest(cur, settings.rr, settings.atrPeriod);
+          const r = scanLatest(cur, rr, settings.atrPeriod, opts);
           const sk = `${key}|${r?.time}`;
           if (r && !seen.current.has(sk)) {
             seen.current.add(sk);
@@ -184,7 +187,7 @@ function Dashboard() {
       setSignals((old) => old.map((x) => (x.status === "PLACED" && Math.random() < 0.08 ? { ...x, status: "FILLED" } : x)));
     }, 1500);
     return () => clearInterval(id);
-  }, [running, pairs, settings.mock, settings.rr, settings.autoExecute]);
+  }, [running, pairs, settings.mock, settings.atrPeriod, settings.autoExecute, trading]);
 
   const latestByCell = useMemo(() => {
     const m: Record<string, DisplaySignal> = {};
@@ -271,7 +274,13 @@ function Dashboard() {
         <TabsContent value="detected" className="mt-4"><RejectionTable rejections={rejections} /></TabsContent>
 
         <TabsContent value="rules" className="mt-4">
-          <RulesTab atrPeriod={settings.atrPeriod} rr={settings.rr} onAtr={async (n) => {
+          <RulesTab atrPeriod={settings.atrPeriod} trading={trading} onTrading={async (t) => {
+            if (!settings.mock && activeConnection) {
+              try { await saveTrading(activeConnection.url, activeConnection.key, t); toast.success("Trade rules saved to VPS — applied to the next setup."); }
+              catch (e) { toast.error(e instanceof Error ? e.message : "Could not save trade rules."); return; }
+            } else toast.success("Trade rules applied to simulated scanner.");
+            setTrading(t);
+          }} onAtr={async (n) => {
             if (!settings.mock && activeConnection) {
               try { await saveAtrPeriod(activeConnection.url, activeConnection.key, n); toast.success(`ATR(${n}) saved to VPS — scanner restarts with it.`); }
               catch (e) { toast.error(e instanceof Error ? e.message : "Could not save ATR period."); return; }
@@ -515,28 +524,69 @@ function DeployTab({ files }: { files: Record<string, string> }) {
   );
 }
 
-function RulesTab({ atrPeriod, rr, onAtr }: { atrPeriod: number; rr: number; onAtr: (n: number) => void }) {
+function RulesTab({ atrPeriod, trading, onAtr, onTrading }: { atrPeriod: number; trading: TradingSettings; onAtr: (n: number) => void; onTrading: (t: TradingSettings) => Promise<void> | void }) {
+  const [draft, setDraft] = useState<TradingSettings>(trading);
+  const [saving, setSaving] = useState(false);
+  useEffect(() => setDraft(trading), [trading]);
+  const set = <K extends keyof TradingSettings>(k: K, v: TradingSettings[K]) => setDraft((d) => ({ ...d, [k]: v }));
+  const pad = [draft.slSpread && "live spread", draft.slBufferOn && `${draft.slBufferPct}% of the border price`].filter(Boolean).join(" + ");
   const rules = [
+    ["Pre-legin", "The candle right before the leg-in must have the same colour as the leg-in (green before a green leg-in, red before a red one), otherwise the setup is rejected."],
     ["Leg-in", `True Range > ATR(${atrPeriod}); body ≥ 60% of range (80:20 perfect, 70:30 average, 60:40 normal).`],
     ["Boring base", `1 to 3 consecutive small-body candles (body < 50%); every one must have True Range < ATR(${atrPeriod}), otherwise the setup is rejected.`],
-    ["Leg-out", `1 to 3 candles right after the base, same direction, each opening within 0.1% of the previous close; every one must have True Range > ATR(${atrPeriod}) and body ≥ 60%, otherwise the setup is rejected.`],
-    ["Size (wick to wick)", "Candle size = High − Low. Leg-in ≥ 2× each boring candle; leg-out size (1st candle, or 1st+2nd, or 1st+2nd+3rd, whichever comes first) ≥ 2× leg-in."],
-    ["Volume", "Leg-in volume > every boring candle; leg-out volume > leg-in."],
+    ["Leg-out", `1 to 3 candles right after the base, same direction, each opening within 0.1% of the previous close; every one must have True Range > ATR(${atrPeriod}) and body ≥ 60%, and none may touch the base's far edge (low for buys, high for sells), otherwise the setup is rejected.`],
+    ["Size (wick to wick)", `Candle size = High − Low. Leg-in ≥ ${draft.leginSize}× each boring candle; leg-out size (1st candle, or 1st+2nd, or 1st+2nd+3rd, whichever comes first) ≥ ${draft.legoutSize}× leg-in.`],
+    ["Volume", `Leg-in volume > every boring candle; leg-out volume ${VOLUME_LABEL[draft.legoutVolume]}.`],
     ["Zone", "Zone high = highest high of the boring candles; zone low = lowest low."],
-    ["Bullish (RBR / DBR)", `Buy Limit at zone high, Stop Loss at zone low, Target ${rr}R.`],
-    ["Bearish (RBD / DBD)", `Sell Limit at zone low, Stop Loss at zone high, Target ${rr}R.`],
+    ["Bullish (RBR / DBR)", `Buy Limit at zone high; Stop Loss at zone low${pad ? ` minus ${pad}` : ""}.`],
+    ["Bearish (RBD / DBD)", `Sell Limit at zone low; Stop Loss at zone high${pad ? ` plus ${pad}` : ""}.`],
+    ["Target", `Risk = |entry − stop loss| (includes any buffer). Take profit = entry ± ${draft.tpFast}× risk under 5 minutes, ${draft.tpSlow}× risk on 5 minutes and up.`],
   ];
+  const Presets = ({ label, id, values, value, onPick, min, max, step, suffix }: { label: string; id: string; values: number[]; value: number; onPick: (n: number) => void; min: number; max: number; step: number; suffix: string }) => (
+    <div className="space-y-1">
+      <Label htmlFor={id}>{label}</Label>
+      <div className="flex flex-wrap items-center gap-2">
+        {values.map((n) => <Button key={n} size="sm" variant={value === n ? "default" : "outline"} onClick={() => onPick(n)}>{n}{suffix}</Button>)}
+        <Input id={id} aria-label={`${label} custom`} type="number" min={min} max={max} step={step} value={value} onChange={(e) => { const n = Number(e.target.value); if (Number.isFinite(n)) onPick(n); }} className="w-20 font-mono" />
+      </div>
+    </div>
+  );
   return (
-    <div className="grid gap-6 md:grid-cols-[280px_1fr]">
-      <div className="space-y-3 rounded-md border border-border bg-card p-4">
-        <h3 className="text-sm font-semibold">ATR period</h3>
-        <p className="text-xs text-muted-foreground">True Range = max(High−Low, |High−prev Close|, |Low−prev Close|). ATR = average True Range of the previous N candles.</p>
-        <div className="flex gap-2">
-          {[14, 100].map((n) => (
-            <Button key={n} size="sm" variant={atrPeriod === n ? "default" : "outline"} onClick={() => onAtr(n)}>ATR {n}</Button>
-          ))}
+    <div className="grid gap-6 md:grid-cols-[320px_1fr]">
+      <div className="space-y-4">
+        <div className="space-y-3 rounded-md border border-border bg-card p-4">
+          <h3 className="text-sm font-semibold">ATR period</h3>
+          <p className="text-xs text-muted-foreground">True Range = max(High−Low, |High−prev Close|, |Low−prev Close|). ATR = TradingView ta.atr: Wilder smoothing, ATR = (previous ATR × (N−1) + TR) ÷ N, including the current candle.</p>
+          <div className="flex gap-2">
+            {[14, 100].map((n) => (
+              <Button key={n} size="sm" variant={atrPeriod === n ? "default" : "outline"} onClick={() => onAtr(n)}>ATR {n}</Button>
+            ))}
+          </div>
+          <p className="font-mono text-xs">Active: ATR({atrPeriod})</p>
         </div>
-        <p className="font-mono text-xs">Active: ATR({atrPeriod})</p>
+        <div className="space-y-4 rounded-md border border-border bg-card p-4">
+          <h3 className="text-sm font-semibold">Trade settings</h3>
+          <Presets label="Take profit under 5 min (× risk)" id="tp-fast" values={[1.5, 2, 3]} value={draft.tpFast} onPick={(n) => set("tpFast", n)} min={0.1} max={20} step={0.1} suffix="R" />
+          <Presets label="Take profit 5 min and up (× risk)" id="tp-slow" values={[2, 3, 4]} value={draft.tpSlow} onPick={(n) => set("tpSlow", n)} min={0.1} max={20} step={0.1} suffix="R" />
+          <div className="space-y-2">
+            <p className="text-sm font-medium">Stop loss padding</p>
+            <div className="flex items-center gap-2"><Checkbox id="sl-spread" checked={draft.slSpread} onCheckedChange={(v) => set("slSpread", v === true)} /><Label htmlFor="sl-spread">Add live spread to stop loss</Label></div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Checkbox id="sl-buffer" checked={draft.slBufferOn} onCheckedChange={(v) => set("slBufferOn", v === true)} /><Label htmlFor="sl-buffer">Add custom buffer</Label>
+              <Input aria-label="Buffer percent of price" type="number" min={0} max={5} step={0.01} value={draft.slBufferPct} disabled={!draft.slBufferOn} onChange={(e) => { const n = Number(e.target.value); if (Number.isFinite(n)) set("slBufferPct", n); }} className="w-20 font-mono" /><span className="text-xs text-muted-foreground">% of price</span>
+            </div>
+            <p className="text-xs text-muted-foreground">Both off: stop loss sits exactly on the zone edge.</p>
+          </div>
+          <Presets label="Leg-in size (× boring)" id="legin-size" values={[1.5, 2]} value={draft.leginSize} onPick={(n) => set("leginSize", n)} min={1} max={10} step={0.1} suffix="×" />
+          <Presets label="Leg-out size (× leg-in)" id="legout-size" values={[1.5, 2]} value={draft.legoutSize} onPick={(n) => set("legoutSize", n)} min={1} max={10} step={0.1} suffix="×" />
+          <div className="space-y-1">
+            <p className="text-sm font-medium">Leg-out volume</p>
+            <div className="flex flex-wrap gap-2">
+              {(["gt", "gte", "lt", "any"] as VolumeMode[]).map((m) => <Button key={m} size="sm" variant={draft.legoutVolume === m ? "default" : "outline"} onClick={() => set("legoutVolume", m)}>{VOLUME_LABEL[m]}</Button>)}
+            </div>
+          </div>
+          <Button className="w-full" disabled={saving} onClick={async () => { setSaving(true); try { await onTrading(draft); } finally { setSaving(false); } }}>{saving ? "Saving…" : "Save trade settings"}</Button>
+        </div>
       </div>
       <ol className="space-y-2">
         {rules.map(([t, d], i) => (

@@ -5,7 +5,13 @@ const heartbeatSchema = z.object({
   connected: z.boolean(), updated_at: z.string().optional(), env: z.enum(["demo", "live"]).optional(),
   account_id: z.union([z.string(), z.number()]).optional(), detail: z.string(),
 });
-const configSchema = z.object({ watchlist: z.record(z.array(z.string())), reward_risk: z.number().optional(), atr_period: z.number().optional(), volume_lots: z.number().optional() });
+const configSchema = z.object({ watchlist: z.record(z.array(z.string())), reward_risk: z.number().optional(), atr_period: z.number().optional(), volume_lots: z.number().optional(),
+  tp_rr_fast: z.number().optional(), tp_rr_slow: z.number().optional(), sl_add_spread: z.boolean().optional(), sl_buffer_enabled: z.boolean().optional(),
+  sl_buffer_pct: z.number().optional(), legin_size_multiple: z.number().optional(), legout_size_multiple: z.number().optional(),
+  legout_volume: z.enum(["gt", "gte", "lt", "any"]).optional(), size_multiple: z.number().optional() });
+/** Trade rules editable from the dashboard. TP values are multiples of risk (entry-to-stop distance). */
+export type TradingSettings = { tpFast: number; tpSlow: number; slSpread: boolean; slBufferOn: boolean; slBufferPct: number; leginSize: number; legoutSize: number; legoutVolume: "gt" | "gte" | "lt" | "any" };
+export const DEFAULT_TRADING: TradingSettings = { tpFast: 2, tpSlow: 2, slSpread: false, slBufferOn: false, slBufferPct: 0.05, leginSize: 2, legoutSize: 2, legoutVolume: "gt" };
 const num = z.coerce.number().nullable();
 const positionSchema = z.object({
   position_id: z.string(), symbol: z.string(), side: z.enum(["BUY", "SELL"]), lots: num, entry: num, sl: num, tp: num,
@@ -98,7 +104,11 @@ export async function readVps(base: string, key: string, signal: AbortSignal) {
     legoutCount: row.legout_count ?? 0, trLegin: row.tr_legin ?? undefined, atrLegin: row.atr_legin ?? undefined,
     reason: row.reason, time: Date.parse(row.created_at),
   }));
-  return { heartbeat, watchlist, signals, atrPeriod, rejections, volumeLots: parsedConfig.volume_lots ?? null };
+  const c = parsedConfig, rr = c.reward_risk ?? DEFAULT_TRADING.tpFast;
+  const trading: TradingSettings = { tpFast: c.tp_rr_fast ?? rr, tpSlow: c.tp_rr_slow ?? rr, slSpread: c.sl_add_spread ?? false,
+    slBufferOn: c.sl_buffer_enabled ?? false, slBufferPct: c.sl_buffer_pct ?? DEFAULT_TRADING.slBufferPct,
+    leginSize: c.legin_size_multiple ?? c.size_multiple ?? 2, legoutSize: c.legout_size_multiple ?? c.size_multiple ?? 2, legoutVolume: c.legout_volume ?? "gt" };
+  return { heartbeat, watchlist, signals, atrPeriod, rejections, volumeLots: parsedConfig.volume_lots ?? null, trading };
 }
 const SUPPORTED = new Set(["S1","S5","S10","S15","S30","S45","M1","M2","M3","M4","M5","M10","M15","M30","M45","M75","M125","H1","H2","H4","H12","D1","W1","MN1"]);
 /** "15 SEC" -> "S15", "1 HR" -> "H1"; null when the VPS engine cannot scan that timeframe. */
@@ -153,4 +163,30 @@ export async function saveVolume(base: string, key: string, lots: number) {
   if (response.status === 401) throw new Error("API key rejected.");
   if (response.status === 404 || response.status === 405) throw new Error("Your VPS is on an older version. Run git pull and docker compose up -d --build on the VPS.");
   if (!response.ok) throw new Error(`Save failed (${response.status}).`);
+}
+
+/** Save TP multiples, SL spread/buffer and size/volume rules; the VPS applies them to the next setup without restarting. */
+export async function saveTrading(base: string, key: string, t: TradingSettings) {
+  const root = apiBase(base, window.location.origin);
+  const settings = { tp_rr_fast: t.tpFast, tp_rr_slow: t.tpSlow, sl_add_spread: t.slSpread, sl_buffer_enabled: t.slBufferOn,
+    sl_buffer_pct: t.slBufferPct, legin_size_multiple: t.leginSize, legout_size_multiple: t.legoutSize, legout_volume: t.legoutVolume };
+  const response = await fetch(root + "config/trading", {
+    method: "PUT", headers: { "X-API-Key": key.trim(), "Content-Type": "application/json" },
+    body: JSON.stringify({ settings }), credentials: "omit", redirect: "error",
+  });
+  if (response.status === 401) throw new Error("API key rejected.");
+  if (response.status === 404 || response.status === 405) throw new Error("Your VPS is on an older version. Run git pull and docker compose up -d --build on the VPS.");
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null) as { detail?: string } | null;
+    throw new Error(detail?.detail ?? `Save failed (${response.status}).`);
+  }
+}
+
+/** Seconds in a dashboard timeframe label ("15 SEC" -> 15, "1 HR" -> 3600). */
+export function timeframeSeconds(label: string): number {
+  if (label.trim() === "1 MN") return 2592000;
+  const m = /^(\d+) (SEC|MIN|HR|D|WK|W)$/.exec(label.trim());
+  if (!m) return 300;
+  const mult: Record<string, number> = { SEC: 1, MIN: 60, HR: 3600, D: 86400, WK: 604800, W: 604800 };
+  return Number(m[1]) * (mult[m[2] ?? ""] ?? 60);
 }

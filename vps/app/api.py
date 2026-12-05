@@ -103,3 +103,34 @@ def save_volume(volume_lots: float = Body(..., embed=True)):
     with open("config.yaml", "w") as f:
         yaml.safe_dump(cfg, f, sort_keys=False, default_flow_style=None)
     return {"ok": True, "volume_lots": cfg["volume_lots"]}
+
+
+TRADING_KEYS = {"tp_rr_fast": (0.1, 20), "tp_rr_slow": (0.1, 20), "sl_buffer_pct": (0, 5),
+                "legin_size_multiple": (1, 10), "legout_size_multiple": (1, 10)}
+
+@app.put("/config/trading", dependencies=[Depends(auth)])
+def save_trading(settings: dict = Body(..., embed=True)):
+    """TP multiples (x risk), SL spread/buffer, size multiples and legout volume rule. Applied without a restart."""
+    if not isinstance(settings, dict):
+        raise HTTPException(400, "settings must be an object")
+    clean = {}
+    for k, (lo, hi) in TRADING_KEYS.items():
+        if k in settings:
+            v = settings[k]
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+                raise HTTPException(400, f"{k} must be between {lo} and {hi}")
+            clean[k] = round(float(v), 4)
+    for k in ("sl_add_spread", "sl_buffer_enabled"):
+        if k in settings:
+            if not isinstance(settings[k], bool):
+                raise HTTPException(400, f"{k} must be true or false")
+            clean[k] = settings[k]
+    if "legout_volume" in settings:
+        if settings["legout_volume"] not in ("gt", "gte", "lt", "any"):
+            raise HTTPException(400, "legout_volume must be gt, gte, lt or any")
+        clean["legout_volume"] = settings["legout_volume"]
+    cfg = yaml.safe_load(open("config.yaml"))
+    cfg.update(clean)
+    with open("config.yaml", "w") as f:
+        yaml.safe_dump(cfg, f, sort_keys=False, default_flow_style=None)
+    return {"ok": True, **clean}

@@ -24,6 +24,14 @@ min_body_ratio: 0.60      # body:wick 60:40 minimum
 size_multiple: 2.0        # legin >= 2x boring, legout >= 2x legin
 max_legout_offset: 3      # base of 1-3 boring candles, legout right after
 reward_risk: ${cfg.rr}
+tp_rr_fast: ${cfg.rr}           # TP = N x risk under 5 minutes
+tp_rr_slow: ${cfg.rr}           # TP = N x risk for 5 minutes and up
+sl_add_spread: false      # add live spread to stop loss
+sl_buffer_enabled: false  # add custom % buffer to stop loss
+sl_buffer_pct: 0.05       # % of zone border price
+legin_size_multiple: 2.0
+legout_size_multiple: 2.0
+legout_volume: gt         # gt, gte, lt, any
 volume_lots: 0.10
 auto_execute: false`,
   "run.sh": `#!/usr/bin/env bash

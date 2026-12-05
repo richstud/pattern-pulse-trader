@@ -98,3 +98,40 @@ class OrderRulesTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class DetectorRulesTest(unittest.TestCase):
+    """Mirrors the TradingView ATR / pre-legin / zone breach / stop buffer tests in src/lib/patterns.test.ts."""
+    CFG = {"atr_period": 14, "min_body_ratio": .6, "size_multiple": 2, "reward_risk": 2}
+
+    def build(self, pre_green=True, legout_low=None):
+        cs = [{"t": i, "o": 100, "h": 101, "l": 99, "c": 100.2, "v": 100} for i in range(20)]
+        if not pre_green:
+            cs[19] = dict(cs[19], c=99.8)
+        cs += [{"t": 20, "o": 100, "h": 104.2, "l": 99.8, "c": 104, "v": 200},
+               {"t": 21, "o": 104, "h": 105, "l": 103, "c": 104.2, "v": 120},
+               {"t": 22, "o": 104, "h": 113.2, "l": 103.8 if legout_low is None else legout_low, "c": 113, "v": 400}]
+        return cs
+
+    def test_atr_matches_wilder_rma(self):
+        from .patterns import atr
+        cs = [{"t": i, "o": 100, "h": 100 + r / 2, "l": 100 - r / 2, "c": 100, "v": 1} for i, r in enumerate([2, 4, 6, 8])]
+        self.assertAlmostEqual(atr(cs, 2, 3), 4)
+        self.assertAlmostEqual(atr(cs, 3, 3), (4 * 2 + 8) / 3)
+
+    def test_detects_and_rejects_pre_legin_colour(self):
+        self.assertTrue(evaluate(self.build(), 20, self.CFG)["ok"])
+        self.assertEqual(evaluate(self.build(pre_green=False), 20, self.CFG)["reason"], "Pre-legin candle does not match legin direction")
+
+    def test_rejects_legout_touching_zone_low(self):
+        self.assertEqual(evaluate(self.build(legout_low=103), 20, self.CFG)["reason"], "Legout #1 breached base zone boundary")
+
+    def test_stop_on_zone_edge_when_padding_off(self):
+        r = evaluate(self.build(), 20, self.CFG, spread=1.0)
+        self.assertEqual((r["limit"], r["sl"], r["tp"]), (105, 103, 109))
+
+    def test_buffer_percent_and_spread_widen_risk_and_tp(self):
+        cfg = dict(self.CFG, sl_add_spread=True, sl_buffer_enabled=True, sl_buffer_pct=1.0, tp_rr_fast=3, tp_rr_slow=2)
+        r = evaluate(self.build(), 20, cfg, spread=0.5, tf_secs=60)
+        self.assertAlmostEqual(r["sl"], 103 - 0.5 - 1.03)
+        self.assertAlmostEqual(r["tp"], 105 + 3 * (105 - r["sl"]))
+        self.assertAlmostEqual(evaluate(self.build(), 20, cfg, 0.5, 300)["tp"], 105 + 2 * (105 - r["sl"]))

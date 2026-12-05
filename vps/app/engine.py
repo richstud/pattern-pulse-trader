@@ -23,7 +23,8 @@ log = logging.getLogger("engine")
 CFG = yaml.safe_load(open("config.yaml"))
 CFG_MTIME = os.path.getmtime("config.yaml")
 
-LIVE_KEYS = ("volume_lots",)  # applied without a restart
+LIVE_KEYS = ("volume_lots", "reward_risk", "tp_rr_fast", "tp_rr_slow", "sl_add_spread", "sl_buffer_enabled",
+             "sl_buffer_pct", "legin_size_multiple", "legout_size_multiple", "legout_volume")  # applied without a restart
 
 def watch_config():
     """Apply a new trade size in place; restart (Docker brings the engine back) for scan changes."""
@@ -36,7 +37,7 @@ def watch_config():
         for k in LIVE_KEYS:
             if k in new:
                 CFG[k] = new[k]
-        log.info("trade size now %s lots (applies to the next order)", CFG.get("volume_lots"))
+        log.info("trade settings updated (lots=%s, applies to the next setup)", CFG.get("volume_lots"))
         return
     log.info("config.yaml changed - restarting engine to apply new watchlist")
     reactor.stop()
@@ -361,7 +362,9 @@ def scan_bars(sym, tf, bars):
     # only setups decided on the last closed bar (base 1..3, legout 1..3)
     last = len(bars) - 1
     for i in range(last - 1, max(0, last - MAX_BORING - MAX_LEGOUT - 2), -1):
-        r = evaluate(bars, i, CFG)
+        q = quotes.get(sym) or {}
+        spread = q["ask"] - q["bid"] if "ask" in q and "bid" in q else 0.0
+        r = evaluate(bars, i, CFG, spread, TF_SECS.get(tf))
         if not r or r["end_index"] != last:
             continue
         if r["ok"]:

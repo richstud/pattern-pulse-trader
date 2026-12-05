@@ -7,16 +7,25 @@ export type Signal = {
   status: "PENDING" | "PLACED" | "FILLED" | "REJECTED";
 };
 
+/** TradingView ta.tr(true): first bar uses High − Low. */
 export const trueRange = (c: Candle, prev?: Candle) =>
   prev ? Math.max(c.h - c.l, Math.abs(c.h - prev.c), Math.abs(c.l - prev.c)) : c.h - c.l;
 
-/** Average True Range of the `period` candles ending before index `i`. */
-export function atrAt(candles: Candle[], i: number, period = 14): number {
-  const start = Math.max(1, i - period);
-  let sum = 0, n = 0;
-  for (let k = start; k < i; k++) { sum += trueRange(candles[k]!, candles[k - 1]); n++; }
-  return n ? sum / n : trueRange(candles[i]!);
+/** TradingView ta.atr(period) = Wilder RMA of TR, seeded with the SMA of the first `period` TRs.
+ *  Includes the candle at index i (as the indicator does). NaN while fewer than `period` candles exist. */
+export function atrSeries(candles: Candle[], period = 14, upTo = candles.length - 1): number[] {
+  const out: number[] = [];
+  let sum = 0, atr = NaN;
+  for (let k = 0; k <= upTo && k < candles.length; k++) {
+    const tr = trueRange(candles[k]!, candles[k - 1]);
+    if (k < period - 1) { sum += tr; out.push(NaN); continue; }
+    if (k === period - 1) atr = (sum + tr) / period;
+    else atr = (atr * (period - 1) + tr) / period;
+    out.push(atr);
+  }
+  return out;
 }
+export const atrAt = (candles: Candle[], i: number, period = 14) => atrSeries(candles, period, i)[i] ?? NaN;
 
 /** Body share of the full range (0..1). 0.6 => body:wick 60:40. */
 export const bodyRatio = (c: Candle) => (c.h - c.l === 0 ? 0 : Math.abs(c.c - c.o) / (c.h - c.l));
@@ -32,19 +41,35 @@ export const candleSize = (c: Candle) => c.h - c.l;
 export const MAX_LEGOUT = 3;
 export const LEGOUT_GAP = 0.001; // next legout open within 0.1% of previous legout close
 
+export type VolumeMode = "gt" | "gte" | "lt" | "any";
+export const VOLUME_LABEL: Record<VolumeMode, string> = { gt: "> legin", gte: "≥ legin", lt: "< legin", any: "any" };
+const volumeOk = (mode: VolumeMode, out: number, legin: number) =>
+  mode === "any" ? true : mode === "gt" ? out > legin : mode === "gte" ? out >= legin : out < legin;
+
+/** Trading options; mirrored by the cfg keys in vps/app/patterns.py. */
+export type LblOptions = {
+  leginSize?: number;      // legin ≥ N× each boring candle
+  legoutSize?: number;     // cumulative legout ≥ N× legin
+  legoutVolume?: VolumeMode;
+  slSpread?: boolean;      // add live spread to the stop
+  spread?: number;         // ask − bid, price units
+  slBufferOn?: boolean;    // add custom buffer to the stop
+  slBufferPct?: number;    // % of the zone border price
+};
+
 export type Rejection = {
   reason: string; boringCount: number; legoutCount: number; leginTime: number; time: number; endIndex: number;
   trLegin: number; atrLegin: number;
 };
 
 /** Full Legin–Boring–Legout evaluation for a legin at index i.
- *  null = no legin + boring candidate; otherwise a passed signal or a rejection with its reason.
- *  Base = 1..3 small-body candles, each TR < ATR. Legout = 1..3 candles, each TR > ATR, same direction,
- *  opening within 0.1% of the previous close; cumulative size must reach 2x legin size. */
-export function evaluateAt(candles: Candle[], i: number, rrMultiple = 2, period = 14) {
+ *  null = no legin + boring candidate; otherwise a passed signal or a rejection with its reason. */
+export function evaluateAt(candles: Candle[], i: number, rrMultiple = 2, period = 14, opts: LblOptions = {}) {
   const legin = candles[i];
   if (!legin || i < 1) return null;
-  const trIn = trueRange(legin, candles[i - 1]!), atrIn = atrAt(candles, i, period);
+  const leginSize = opts.leginSize ?? 2, legoutSize = opts.legoutSize ?? 2, volMode = opts.legoutVolume ?? "gt";
+  const atrs = atrSeries(candles, period, Math.min(candles.length - 1, i + MAX_BORING + MAX_LEGOUT + 1));
+  const trIn = trueRange(legin, candles[i - 1]!), atrIn = atrs[i]!;
   if (!(trIn > atrIn) || bodyRatio(legin) < MIN_BODY_RATIO) return null;
   const sizeIn = candleSize(legin);
   let n = 0;
@@ -57,15 +82,17 @@ export function evaluateAt(candles: Candle[], i: number, rrMultiple = 2, period 
   let zoneH = -Infinity, zoneL = Infinity;
   for (let k = 1; k <= n; k++) {
     const bi = i + k, b = candles[bi]!;
-    const tr = trueRange(b, candles[bi - 1]!), atr = atrAt(candles, bi, period);
+    const tr = trueRange(b, candles[bi - 1]!), atr = atrs[bi]!;
     if (!(tr < atr)) return fail(`Boring #${k} TR ${tr.toFixed(5)} ≥ ATR ${atr.toFixed(5)}`, bi);
     if (!(legin.v > b.v)) return fail(`Boring #${k} volume not below legin volume`, bi);
-    if (sizeIn < 2 * candleSize(b)) return fail(`Legin size not 2× boring #${k} size`, bi);
+    if (sizeIn < leginSize * candleSize(b)) return fail(`Legin size not ${leginSize}× boring #${k} size`, bi);
     zoneH = Math.max(zoneH, b.h); zoneL = Math.min(zoneL, b.l);
   }
   const start = i + n + 1;
   if (!Number.isFinite(zoneH) || !Number.isFinite(zoneL) || zoneH <= zoneL)
     return fail("Boring zone has zero or invalid wick-to-wick size", start);
+  const inUp = legin.c > legin.o, pre = candles[i - 1]!;
+  if (inUp ? !(pre.c > pre.o) : !(pre.c < pre.o)) return fail("Pre-legin candle does not match legin direction", start);
   const up = candles[start]!.c > candles[start]!.o;
   let total = 0;
   for (let k = 1; k <= MAX_LEGOUT; k++) {
@@ -74,52 +101,59 @@ export function evaluateAt(candles: Candle[], i: number, rrMultiple = 2, period 
     if (k > 1) {
       const prev = candles[oi - 1]!;
       if ((out.c > out.o) !== up || Math.abs(out.o - prev.c) > LEGOUT_GAP * prev.c)
-        return fail(`Legout size ${total.toFixed(5)} < 2× legin ${sizeIn.toFixed(5)} (legout #${k} not a continuation)`, oi, k - 1);
+        return fail(`Legout size ${total.toFixed(5)} < ${legoutSize}× legin ${sizeIn.toFixed(5)} (legout #${k} not a continuation)`, oi, k - 1);
     }
-    const tr = trueRange(out, candles[oi - 1]!), atr = atrAt(candles, oi, period);
+    if (up ? out.l <= zoneL : out.h >= zoneH) return fail(`Legout #${k} breached base zone boundary`, oi, k);
+    const tr = trueRange(out, candles[oi - 1]!), atr = atrs[oi]!;
     if (!(tr > atr)) return fail(`Legout #${k} TR ${tr.toFixed(5)} < ATR ${atr.toFixed(5)}`, oi, k);
-    if (bodyRatio(out) < MIN_BODY_RATIO) return fail(`Legout #${k} body ${(bodyRatio(out) * 100).toFixed(0)}% < 60%`, oi, k);
-    if (!(out.v > legin.v)) return fail(`Legout #${k} volume not above legin volume`, oi, k);
+    if (bodyRatio(out) < MIN_BODY_RATIO) return fail(`Legout #${k} body ${(bodyRatio(out) * 100).toFixed(1)}% < 60.0%`, oi, k);
+    if (!volumeOk(volMode, out.v, legin.v)) return fail(`Legout #${k} volume not ${VOLUME_LABEL[volMode]} volume`, oi, k);
     total += candleSize(out);
-    if (total >= 2 * sizeIn) {
-      const inUp = legin.c > legin.o;
+    if (total >= legoutSize * sizeIn) {
       const type: PatternType = up ? (inUp ? "RBR" : "DBR") : inUp ? "RBD" : "DBD";
-      return { ok: true as const, signal: { ...orderLevels(type, zoneH, zoneL, rrMultiple), type, boringHigh: zoneH, boringLow: zoneL, boringCount: n,
+      return { ok: true as const, signal: { ...orderLevels(type, zoneH, zoneL, rrMultiple, opts), type, boringHigh: zoneH, boringLow: zoneL, boringCount: n,
         bodyRatioLegin: bodyRatio(legin), bodyRatioLegout: bodyRatio(candles[start]!), legoutIndex: k as 1 | 2 | 3, time: out.t, endIndex: oi } };
     }
   }
-  return fail(`Legout size ${total.toFixed(5)} < 2× legin ${sizeIn.toFixed(5)} after ${MAX_LEGOUT} candles`, start + MAX_LEGOUT - 1, MAX_LEGOUT);
+  return fail(`Legout size ${total.toFixed(5)} < ${legoutSize}× legin ${sizeIn.toFixed(5)} after ${MAX_LEGOUT} candles`, start + MAX_LEGOUT - 1, MAX_LEGOUT);
 }
 
-export function detectAt(candles: Candle[], i: number, rrMultiple = 2, period = 14) {
-  const r = evaluateAt(candles, i, rrMultiple, period);
+export function detectAt(candles: Candle[], i: number, rrMultiple = 2, period = 14, opts: LblOptions = {}) {
+  const r = evaluateAt(candles, i, rrMultiple, period, opts);
   return r?.ok ? r.signal : null;
 }
 
 /** Rejections decided on the newest candle (so each is reported once as candles arrive). */
-export function rejectionsLatest(candles: Candle[], rrMultiple = 2, period = 14): Rejection[] {
+export function rejectionsLatest(candles: Candle[], rrMultiple = 2, period = 14, opts: LblOptions = {}): Rejection[] {
   const last = candles.length - 1, out: Rejection[] = [];
   for (let i = last - 1; i >= Math.max(1, last - MAX_BORING - MAX_LEGOUT - 1); i--) {
-    const r = evaluateAt(candles, i, rrMultiple, period);
+    const r = evaluateAt(candles, i, rrMultiple, period, opts);
     if (r && !r.ok && r.rejection.endIndex === last) out.push(r.rejection);
   }
   return out;
 }
 
-export function orderLevels(type: PatternType, boringHigh: number, boringLow: number, rrMultiple = 2) {
+/** Entry stays on the zone border. Stop = opposite border, optionally padded by spread and/or a % of that border price.
+ *  Take profit = entry ± rrMultiple × risk, where risk includes the padding. */
+export function orderLevels(type: PatternType, boringHigh: number, boringLow: number, rrMultiple = 2, opts: LblOptions = {}) {
   const bull = type === "RBR" || type === "DBR";
   const limit = bull ? boringHigh : boringLow;
-  const sl = bull ? boringLow : boringHigh;
+  const border = bull ? boringLow : boringHigh;
+  const pad = (opts.slSpread ? Math.max(0, opts.spread ?? 0) : 0) + (opts.slBufferOn ? Math.abs(border) * Math.max(0, opts.slBufferPct ?? 0) / 100 : 0);
+  const sl = bull ? border - pad : border + pad;
   const risk = Math.abs(limit - sl);
   const tp = bull ? limit + risk * rrMultiple : limit - risk * rrMultiple;
   return { side: (bull ? "BUY" : "SELL") as "BUY" | "SELL", limit, sl, tp, rr: rrMultiple };
 }
 
 /** Scan the most recent candles; returns the latest completed pattern if any. */
-export function scanLatest(candles: Candle[], rrMultiple = 2, period = 14) {
+export function scanLatest(candles: Candle[], rrMultiple = 2, period = 14, opts: LblOptions = {}) {
   for (let i = candles.length - 3; i >= Math.max(1, candles.length - 10); i--) {
-    const r = detectAt(candles, i, rrMultiple, period);
+    const r = detectAt(candles, i, rrMultiple, period, opts);
     if (r) return r;
   }
   return null;
 }
+
+/** Take-profit multiple of risk: one for timeframes under 5 minutes, another for 5 minutes and up. */
+export const tpMultipleFor = (tfSeconds: number, fast: number, slow: number) => (tfSeconds < 300 ? fast : slow);
