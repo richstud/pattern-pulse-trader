@@ -26,6 +26,12 @@ sudo ufw allow 22 && sudo ufw allow 8000 && sudo ufw enable
 ## Watchlist from the dashboard
 Pick tickers/timeframes in "Symbols & Timeframes" and press **Save & apply to VPS**. The API writes `config.yaml` (shared with the engine) and the engine restarts itself within seconds. First time only: `git pull && docker compose up -d --build`.
 
+## Automatic connection recovery
+- On either a clean or unexpected cTrader socket disconnect, the engine marks scanning offline, clears unfinished bars/quotes, records unconfirmed orders as `UNKNOWN`, and exits with code 1. Docker's existing `restart: unless-stopped` policy starts a fresh engine/client automatically; no in-process reconnect is attempted.
+- Recovery timing depends on Docker restart backoff, network availability, broker authorization and history warm-up. It cannot guarantee uninterrupted ticks or repair expired credentials. Broker-held orders/positions are not cancelled or resubmitted by this recovery.
+- After restart, minute-based history is seeded again; second-based feeds must collect fresh bars. A manually stopped container stays stopped.
+- Deploy this engine-only update using `cd /opt/trading-bot`, `git pull`, `cd vps`, then `docker compose up -d --build engine`. Back up local `config.yaml` edits first if Git reports a conflict. Check `docker compose logs --tail=80 engine` for authorization, tick subscription and history seeding; `docker compose ps engine` shows container state.
+
 ## Trade size and live PnL
 - `PUT /config/volume` (dashboard: Symbols & Timeframes → Trade size) sets `volume_lots`; the engine applies it to the next order without restarting. Broker min/step are still enforced and size is never raised.
 - The engine reconciles open positions with cTrader every 5 s (and right after fills) and writes them to the `positions` table every second, marked to the latest tick (BUY at bid, SELL at ask). `GET /positions` serves them; PnL is in each symbol's quote currency, plus swap and commission.

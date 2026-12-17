@@ -197,17 +197,26 @@ def got_details(m, found):
     log.info("ready: %s", ", ".join(symbols))
 
 def on_disconnected(_, reason):
+    """Exit on socket loss; Docker restarts a fresh client instead of reusing its service."""
     global ready
     ready = False
     seed_queue.clear()
     cur_bar.clear()
     quotes.clear()
-    for sig_id in list(pending_orders.values()):
-        update_order(sig_id, "unknown", "Connection lost before broker confirmation; check cTrader before retrying")
-    pending_orders.clear()
-    beat(False, f"disconnected: {reason}")
-    log.warning("disconnected: %s - reconnecting in 5s", reason)
-    reactor.callLater(5, client.startService)
+    log.warning("disconnected: %s - exiting for automatic Docker restart", reason)
+    try:
+        beat(False, f"disconnected: {reason}; restarting engine automatically")
+        for sig_id in list(pending_orders.values()):
+            try:
+                update_order(sig_id, "unknown", "Connection lost before broker confirmation; check cTrader before retrying")
+            except Exception:
+                log.exception("Could not record lost confirmation for signal %s; startup will reconcile it", sig_id)
+    finally:
+        pending_orders.clear()
+        # SystemExit inside a Twisted callback can be swallowed. Terminate the actual
+        # process so restart: unless-stopped starts a fresh reactor/client. The startup
+        # database sweep also marks unconfirmed submissions unknown; it never resends.
+        os._exit(1)
 
 def to_bars(m, digits_scale=100000):
     out = []

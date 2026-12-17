@@ -149,6 +149,51 @@ class SubmissionFlowTest(unittest.TestCase):
         self.engine.on_message(None, envelope(event))
         self.assertEqual(self.row["status"], "submitting")
 
+    def test_socket_loss_exits_for_docker_without_resubmitting(self):
+        from twisted.internet.error import ConnectionDone, ConnectionLost
+        for error in (ConnectionDone, ConnectionLost):
+            with self.subTest(error=error.__name__):
+                self.engine.ready = True
+                self.row["status"] = "submitting"
+                self.engine.pending_orders["LBL-3"] = 3
+                self.engine.seed_queue.append("queued history")
+                self.engine.cur_bar[("LTCUSD", "M1")] = {"t": 1}
+                self.engine.quotes["LTCUSD"] = QUOTE.copy()
+                with patch.object(self.engine, "beat") as beat, \
+                     patch.object(self.engine.os, "_exit") as exit_process, \
+                     patch.object(self.engine.reactor, "callLater") as later:
+                    self.engine.on_disconnected(None, Failure(error()))
+                exit_process.assert_called_once_with(1)
+                later.assert_not_called()
+                self.assertFalse(self.engine.ready)
+                self.assertEqual(self.engine.seed_queue, [])
+                self.assertEqual(self.engine.cur_bar, {})
+                self.assertEqual(self.engine.quotes, {})
+                self.assertEqual(self.engine.pending_orders, {})
+                self.assertEqual(self.row["status"], "unknown")
+                self.assertIn("check cTrader before retrying", self.row["note"])
+                self.assertEqual(self.sent, [])
+                self.assertFalse(beat.call_args.args[0])
+                self.assertIn("restarting engine automatically", beat.call_args.args[1])
+
+    def test_disconnect_storage_failure_still_exits(self):
+        self.engine.pending_orders["LBL-3"] = 3
+        with patch.object(self.engine, "beat"), \
+             patch.object(self.engine, "update_order", side_effect=RuntimeError("DB unavailable")), \
+             patch.object(self.engine.os, "_exit") as exit_process:
+            self.engine.on_disconnected(None, "socket lost")
+        exit_process.assert_called_once_with(1)
+        self.assertEqual(self.engine.pending_orders, {})
+
+    def test_disconnect_does_not_overwrite_confirmed_fill(self):
+        self.row.update(status="filled", order_id="123")
+        self.engine.pending_orders["LBL-3"] = 3
+        with patch.object(self.engine, "beat"), patch.object(self.engine.os, "_exit") as exit_process:
+            self.engine.on_disconnected(None, "socket lost")
+        self.assertEqual(self.row["status"], "filled")
+        self.assertEqual(self.row["order_id"], "123")
+        exit_process.assert_called_once_with(1)
+
 
 if __name__ == "__main__":
     unittest.main()

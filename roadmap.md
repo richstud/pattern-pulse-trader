@@ -1,3 +1,8 @@
+# Automatic engine recovery
+- [x] Exit on cTrader socket loss and let Docker start a fresh engine; preserve unknown-order safety.
+- [x] Validate 40 VPS tests, real child-process exit code 1, and clean build checks.
+- VPS rollout and real broker reconnection require the user to pull and rebuild the engine.
+
 # Dashboard connection updates
 - [x] Remember successful VPS connections and reconnect on page open; forget on disconnect.
 - [x] Recover polling after timeouts and display genuine connection/engine issues.

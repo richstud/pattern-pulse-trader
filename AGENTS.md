@@ -41,3 +41,4 @@ use the editor.
 - Live PnL: engine reconciles positions and marks them to the latest tick into the positions table (vps/app/positions.py, GET /positions); the dashboard polls it every second and labels PnL as quote currency because the engine does no account-currency conversion.
 - Trade size (volume_lots) is applied by the engine without restart (LIVE_KEYS in engine.watch_config); other config changes still restart it.
 - Order levels (orderLevels / order_levels) and TradingView-style Wilder ATR (atrSeries / atr_series) live in the pattern modules of both runtimes; trade settings are saved via PUT /config/trading and are LIVE_KEYS so they apply without an engine restart.
+- On cTrader socket disconnect, exit the engine process for Docker's restart policy instead of restarting the same Twisted service; retain unknown-order handling without retries to avoid duplicate trades.
