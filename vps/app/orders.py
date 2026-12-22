@@ -1,5 +1,5 @@
 """Broker-unit sizing, price validation and acknowledgement decoding (no network I/O)."""
-from decimal import Decimal, ROUND_FLOOR, ROUND_HALF_UP
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAErrorRes, ProtoOAOrderErrorEvent, ProtoOAExecutionEvent)
 from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOAExecutionType
@@ -18,6 +18,82 @@ def order_volume(lots, info):
         min_lots = Decimal(minimum) / Decimal(str(info["lotSize"]))
         raise ValueError(f"INVALID_VOLUME: configured {lots} lots is below broker minimum {min_lots} lots after step rounding; size was not increased")
     return volume
+
+
+def min_distance(info, field, reference):
+    """Broker minimum stop distance in price: points (10^-digits) or a percentage of the reference price."""
+    value = Decimal(str(info.get(field, 0)))
+    mode = info.get("distanceSetIn", 1)
+    if mode not in (1, 2):
+        raise ValueError("INVALID_STOPS: unknown broker distance unit")
+    return value * Decimal(1).scaleb(-int(info["digits"])) if mode == 1 else Decimal(str(reference)) * value / 100
+
+
+def widen_stop(signal, info):
+    """Only when the user enabled it: a stop closer than the broker minimum is moved out to exactly that minimum and
+    the target keeps the same multiple of the new risk. The entry is never moved. Returns (signal, note or None)."""
+    unit = Decimal(1).scaleb(-int(info["digits"]))
+    raw = [Decimal(str(signal[k])) for k in ("limit", "sl", "tp")]
+    if signal.get("side") not in ("BUY", "SELL") or not all(p.is_finite() and p > 0 for p in raw) or raw[0] == raw[1]:
+        return signal, None
+    entry, sl = (p.quantize(unit, rounding=ROUND_HALF_UP) for p in raw[:2])
+    need = min_distance(info, "slDistance", entry).quantize(unit, rounding=ROUND_CEILING)
+    if abs(entry - sl) >= need:
+        return signal, None
+    rr = abs(raw[2] - raw[0]) / abs(raw[0] - raw[1])
+    buy = signal["side"] == "BUY"
+    new_sl = entry - need if buy else entry + need
+    new_tp = (entry + rr * need if buy else entry - rr * need).quantize(unit, rounding=ROUND_HALF_UP)
+    note = f"Stop widened from {sl} to {new_sl} (broker minimum distance {need}); target kept at {float(rr):.2f}R"
+    return dict(signal, sl=float(new_sl), tp=float(new_tp)), note
+
+
+def expiry_reason(side, risk, age_secs, tf_secs, closest, quote, now, candles=None, runaway_r=None):
+    """Why a still-unfilled limit order should be cancelled, or None. closest = the price nearest to the entry seen
+    since the order was tracked (lowest ask for BUY, highest bid for SELL)."""
+    if candles and tf_secs and age_secs >= candles * tf_secs:
+        return f"Expired: not filled within {candles} candles"
+    if runaway_r and risk > 0 and closest is not None and quote and 0 <= now - quote.get("time", -1e18) <= 30:
+        ran = quote["ask"] - closest if side == "BUY" else closest - quote["bid"]
+        if ran >= runaway_r * risk:
+            return f"Expired: price ran {runaway_r:g}R away from its closest approach without filling"
+    return None
+
+
+def fill_details(event):
+    """Position, price and time of an entry fill from a broker execution event."""
+    if not event.HasField("deal"):
+        return None
+    d = event.deal
+    pid = d.positionId or (event.position.positionId if event.HasField("position") else 0)
+    return {"position_id": str(pid) if pid else None,
+            "price": d.executionPrice if d.HasField("executionPrice") else None,
+            "ts": d.executionTimestamp or None}
+
+
+def close_details(deal):
+    """Exit price, time and realised PnL (account currency, incl. swap and commission) of a closing deal; else None."""
+    if not deal.HasField("closePositionDetail") or not deal.positionId:
+        return None
+    c = deal.closePositionDetail
+    scale = 10 ** (c.moneyDigits if c.HasField("moneyDigits") else deal.moneyDigits if deal.HasField("moneyDigits") else 2)
+    return {"position_id": str(deal.positionId), "deal_id": str(deal.dealId),
+            "price": deal.executionPrice if deal.HasField("executionPrice") else None,
+            "ts": deal.executionTimestamp or None, "pnl": (c.grossProfit + c.swap + c.commission) / scale}
+
+
+def exit_reason(side, price, sl, tp, protective=False):
+    """TP hit / SL hit from where the position closed; protective = closed by its own stop-loss/take-profit order."""
+    if price is None or sl is None or tp is None:
+        return "Closed"
+    buy, tol = side == "BUY", abs(tp - sl) * 0.02
+    if (price >= tp - tol) if buy else (price <= tp + tol):
+        return "TP hit"
+    if (price <= sl + tol) if buy else (price >= sl - tol):
+        return "SL hit"
+    if protective:
+        return "TP hit" if abs(price - tp) < abs(price - sl) else "SL hit"
+    return "Closed manually"
 
 
 def order_prices(signal, info, quote, now):
@@ -39,13 +115,8 @@ def order_prices(signal, info, quote, now):
         raise ValueError("INVALID_QUOTE: a valid bid/ask is required")
     if (buy and entry >= ask) or (not buy and entry <= bid):
         raise ValueError("INVALID_LIMIT: boring-zone entry is on the wrong side of the current market; entry was not moved")
-    # Broker stop distances are points (10^-digits) or percentages of price.
     def distance(field, reference):
-        value = Decimal(str(info.get(field, 0)))
-        mode = info.get("distanceSetIn", 1)
-        if mode not in (1, 2):
-            raise ValueError("INVALID_STOPS: unknown broker distance unit")
-        return value * unit if mode == 1 else reference * value / 100
+        return min_distance(info, field, reference)
     market = bid if buy else ask
     for field, level in (("slDistance", sl), ("tpDistance", tp)):
         if abs(entry - level) < distance(field, entry) or abs(market - level) < distance(field, market):

@@ -135,3 +135,94 @@ class DetectorRulesTest(unittest.TestCase):
         self.assertAlmostEqual(r["sl"], 103 - 0.5 - 1.03)
         self.assertAlmostEqual(r["tp"], 105 + 3 * (105 - r["sl"]))
         self.assertAlmostEqual(evaluate(self.build(), 20, cfg, 0.5, 300)["tp"], 105 + 2 * (105 - r["sl"]))
+
+
+class LegoutAndZoneRulesTest(unittest.TestCase):
+    """Client rules: legout #2/#3 open at or beyond the previous legout close and never touch the entry edge;
+    fresh zone filter; spread and per-ticker buffers on the entry. Mirrors src/lib/patterns.test.ts."""
+    CFG = {"atr_period": 14, "min_body_ratio": .6, "size_multiple": 2, "reward_risk": 2}
+    OUT1 = {"t": 22, "o": 104, "h": 109, "l": 103.8, "c": 108.8, "v": 400}
+
+    def head(self):
+        cs = [{"t": i, "o": 100, "h": 101, "l": 99, "c": 100.2, "v": 100} for i in range(20)]
+        return cs + [{"t": 20, "o": 100, "h": 104.2, "l": 99.8, "c": 104, "v": 200},
+                     {"t": 21, "o": 104, "h": 105, "l": 103, "c": 104.2, "v": 120}]
+
+    def two(self, **second):
+        return self.head() + [self.OUT1, dict({"t": 23, "o": 108.8, "h": 113, "l": 108.7, "c": 112.9, "v": 400}, **second)]
+
+    def test_second_legout_opening_at_previous_close_passes(self):
+        self.assertTrue(evaluate(self.two(), 20, self.CFG)["ok"])
+
+    def test_second_legout_opening_below_previous_close_fails(self):
+        r = evaluate(self.two(o=108.7, l=108.6), 20, self.CFG)
+        self.assertEqual(r["reason"], "Legout #2 opened below legout #1 close")
+
+    def test_second_legout_wick_touching_boring_high_fails(self):
+        r = evaluate(self.two(l=105, h=113.5, c=113.4), 20, self.CFG)
+        self.assertEqual(r["reason"], "Legout #2 wick touched boring high")
+
+    def test_legout_rule_can_be_switched_off(self):
+        self.assertTrue(evaluate(self.two(o=108.7, l=108.6), 20, dict(self.CFG, legout_rule=False))["ok"])
+
+    def test_fresh_zone_filter_rejects_a_zone_price_already_traded_in(self):
+        cs = self.two()
+        cs[10] = dict(cs[10], h=103.5)  # ten candles before the legin, inside the 103-105 zone
+        r = evaluate(cs, 20, self.CFG)
+        self.assertEqual(r["reason"], "Fresh zone filter: price already traded in this zone 10 candle(s) before the legin")
+        self.assertTrue(evaluate(cs, 20, dict(self.CFG, fresh_zone_filter=False))["ok"])
+
+    def test_spread_on_entry_moves_limit_toward_market_only_when_ticked(self):
+        from .patterns import order_levels
+        self.assertEqual(order_levels(True, 105, 103, 2, {}, 0.5)[0], 105)
+        self.assertEqual(order_levels(True, 105, 103, 2, {"entry_add_spread": True}, 0.5), (105.5, 103, 110.5))
+        self.assertEqual(order_levels(False, 105, 103, 2, {"entry_add_spread": True}, 0.5), (102.5, 105, 97.5))
+
+    def test_per_ticker_buffers_use_each_tickers_own_unit(self):
+        from .patterns import order_levels, buffer_unit
+        self.assertEqual(buffer_unit("EURUSD"), ("pips", 0.0001))
+        self.assertEqual(buffer_unit("USDJPY"), ("pips", 0.01))
+        self.assertEqual(buffer_unit("XAUUSD"), ("USD", 1))
+        self.assertEqual(buffer_unit("BTCUSD"), ("USD", 1))
+        self.assertEqual(buffer_unit("US100"), ("points", 1))
+        cfg = {"symbol_buffers": {"EURUSD": {"entry": 1.5, "sl": 2}, "US100": {"entry": 5, "sl": 10}}}
+        limit, sl, tp = order_levels(True, 1.1000, 1.0990, 2, cfg, 0.0, "EURUSD")
+        self.assertAlmostEqual(limit, 1.10015); self.assertAlmostEqual(sl, 1.0988)
+        self.assertAlmostEqual(tp, limit + 2 * (limit - sl))
+        self.assertEqual(order_levels(False, 21010, 21000, 2, cfg, 0.0, "US100")[:2], (20995, 21020))
+        self.assertEqual(order_levels(True, 105, 103, 2, cfg, 0.0, "XAUUSD")[:2], (105, 103))
+        self.assertEqual(order_levels(True, 105, 103, 2, dict(cfg, symbol_buffers_enabled=False), 0.0, "US100")[:2], (105, 103))
+
+
+class OrderLifecycleTest(unittest.TestCase):
+    def test_stop_closer_than_broker_minimum_is_widened_and_target_keeps_its_multiple(self):
+        from .orders import widen_stop
+        signal, note = widen_stop(SIGNAL, dict(INFO, slDistance=5))  # 5 points = 0.05; zone risk is only 0.02
+        self.assertEqual((signal["limit"], signal["sl"], signal["tp"]), (43.62, 43.57, 43.72))
+        self.assertIn("broker minimum", note)
+        self.assertEqual(order_prices(signal, dict(INFO, slDistance=5), QUOTE, 100), (43.62, 43.57, 43.72))
+
+    def test_stop_already_wide_enough_is_left_alone(self):
+        from .orders import widen_stop
+        self.assertEqual(widen_stop(SIGNAL, dict(INFO, slDistance=2)), (SIGNAL, None))
+
+    def test_unfilled_limit_expires_after_the_chosen_number_of_candles(self):
+        from .orders import expiry_reason
+        self.assertIsNone(expiry_reason("BUY", 0.02, 359, 60, 43.72, QUOTE, 100, candles=6))
+        self.assertEqual(expiry_reason("BUY", 0.02, 360, 60, 43.72, QUOTE, 100, candles=6), "Expired: not filled within 6 candles")
+
+    def test_unfilled_limit_expires_when_price_runs_one_and_a_half_r_away(self):
+        from .orders import expiry_reason
+        q = dict(QUOTE, ask=43.76)
+        self.assertIsNone(expiry_reason("BUY", 0.02, 10, 60, 43.74, q, 100, candles=6, runaway_r=1.5))
+        self.assertIn("1.5R", expiry_reason("BUY", 0.02, 10, 60, 43.72, q, 100, candles=6, runaway_r=1.5))
+        self.assertIn("1.5R", expiry_reason("SELL", 0.02, 10, 60, 43.73, dict(QUOTE, bid=43.69), 100, runaway_r=1.5))
+        self.assertIsNone(expiry_reason("BUY", 0.02, 10, 60, 43.72, q, 100, candles=6))  # runaway box unticked
+
+    def test_exit_reason_is_read_from_where_the_trade_closed(self):
+        from .orders import exit_reason
+        self.assertEqual(exit_reason("BUY", 43.66, 43.60, 43.66), "TP hit")
+        self.assertEqual(exit_reason("BUY", 43.59, 43.60, 43.66), "SL hit")
+        self.assertEqual(exit_reason("SELL", 43.90, 43.90, 43.60), "SL hit")
+        self.assertEqual(exit_reason("SELL", 43.60, 43.90, 43.60), "TP hit")
+        self.assertEqual(exit_reason("BUY", 43.63, 43.60, 43.66), "Closed manually")

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { detectAt, evaluateAt, rejectionsLatest, orderLevels, atrAt, tpMultipleFor, type Candle } from "./patterns";
+import { detectAt, evaluateAt, rejectionsLatest, orderLevels, atrAt, tpMultipleFor, bufferUnit, symbolPads, type Candle } from "./patterns";
 
 const flat = (n: number): Candle[] => Array.from({ length: n }, (_, i) => ({ t: i, o: 100, h: 101, l: 99, c: 100.2, v: 100 }));
 const build = (leginUp: boolean, outUp: boolean, outVol = 400) => {
@@ -142,5 +142,48 @@ describe("TradingView ATR, pre-legin, zone breach and stop buffer", () => {
   });
   it("legout volume rule can be relaxed", () => {
     expect(detectAt(build(true, true, 150), 20, 2, 14, { legoutVolume: "any" })).not.toBeNull();
+  });
+});
+
+describe("legout momentum, fresh zone, entry spread and per-ticker buffers", () => {
+  const head = () => {
+    const c = flat(20);
+    c.push({ t: 20, o: 100, h: 104.2, l: 99.8, c: 104, v: 200 }, { t: 21, o: 104, h: 105, l: 103, c: 104.2, v: 120 });
+    return c;
+  };
+  const two = (second: Partial<Candle> = {}) => [...head(), { t: 22, o: 104, h: 109, l: 103.8, c: 108.8, v: 400 }, { t: 23, o: 108.8, h: 113, l: 108.7, c: 112.9, v: 400, ...second }];
+  const reason = (c: Candle[], opts = {}) => { const r = evaluateAt(c, 20, 2, 14, opts)!; return r.ok ? "ok" : r.rejection.reason; };
+  it("2nd legout opening exactly at the 1st legout close passes; one tick below fails", () => {
+    expect(reason(two())).toBe("ok");
+    expect(reason(two({ o: 108.7, l: 108.6 }))).toBe("Legout #2 opened below legout #1 close");
+  });
+  it("2nd legout wick touching the boring high fails a buy", () => {
+    expect(reason(two({ l: 105, h: 113.5, c: 113.4 }))).toBe("Legout #2 wick touched boring high");
+  });
+  it("legout momentum rule can be unticked", () => {
+    expect(reason(two({ o: 108.7, l: 108.6 }), { legoutRule: false })).toBe("ok");
+  });
+  it("fresh zone filter rejects a zone price already traded in, and can be unticked", () => {
+    const c = two();
+    c[10] = { ...c[10]!, h: 103.5 };
+    expect(reason(c)).toBe("Fresh zone filter: price already traded in this zone 10 candle(s) before the legin");
+    expect(reason(c, { freshZone: false })).toBe("ok");
+  });
+  it("spread is added to the entry only when ticked", () => {
+    expect(orderLevels("RBR", 105, 103, 2, { spread: 0.5 }).limit).toBe(105);
+    expect(orderLevels("RBR", 105, 103, 2, { spread: 0.5, entrySpread: true })).toMatchObject({ limit: 105.5, sl: 103, tp: 110.5 });
+    expect(orderLevels("RBD", 105, 103, 2, { spread: 0.5, entrySpread: true })).toMatchObject({ limit: 102.5, sl: 105, tp: 97.5 });
+  });
+  it("per-ticker buffers use pips for forex, price for gold and crypto, points for indices", () => {
+    expect(bufferUnit("EURUSD")).toEqual({ unit: "pips", size: 0.0001 });
+    expect(bufferUnit("USDJPY")).toEqual({ unit: "pips", size: 0.01 });
+    expect(bufferUnit("XAUUSD")).toEqual({ unit: "USD", size: 1 });
+    expect(bufferUnit("BTCUSD")).toEqual({ unit: "USD", size: 1 });
+    expect(bufferUnit("US100")).toEqual({ unit: "points", size: 1 });
+    const buffers = { EURUSD: { entry: 1.5, sl: 2 }, US100: { entry: 5, sl: 10 } };
+    const fx = orderLevels("RBR", 1.1, 1.099, 2, symbolPads("EURUSD", true, buffers));
+    expect(fx.limit).toBeCloseTo(1.10015); expect(fx.sl).toBeCloseTo(1.0988); expect(fx.tp).toBeCloseTo(fx.limit + 2 * (fx.limit - fx.sl));
+    expect(orderLevels("RBD", 21010, 21000, 2, symbolPads("US100", true, buffers))).toMatchObject({ limit: 20995, sl: 21020 });
+    expect(orderLevels("RBR", 105, 103, 2, symbolPads("US100", false, buffers))).toMatchObject({ limit: 105, sl: 103 });
   });
 });

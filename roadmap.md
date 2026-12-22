@@ -1,3 +1,9 @@
+# Tick-box rules, 30-day history and Trade Ledger
+- [x] Leg-out momentum rule (exact open rule confirmed by client), fresh zone filter, spread on entry, per-ticker buffers with units, broker-minimum stop widening, order expiry — dashboard and VPS.
+- [x] 30 days of trades and Detected Trades, IST + UTC, Trade Ledger with exit result, PnL and CSV.
+- [x] 59 VPS tests, 50 dashboard tests and a browser check against controlled VPS responses pass.
+- VPS rollout (git pull + rebuild all services) is the user's step; order expiry, exit tracking and stop widening are untested against the real broker.
+
 # Automatic engine recovery
 - [x] Exit on cTrader socket loss and let Docker start a fresh engine; preserve unknown-order safety.
 - [x] Validate 40 VPS tests, real child-process exit code 1, and clean build checks.

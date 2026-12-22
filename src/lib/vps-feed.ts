@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Signal } from "./patterns";
+import type { Signal, SymbolBuffers } from "./patterns";
 
 const heartbeatSchema = z.object({
   connected: z.boolean(), updated_at: z.string().optional(), env: z.enum(["demo", "live"]).optional(),
@@ -8,10 +8,20 @@ const heartbeatSchema = z.object({
 const configSchema = z.object({ watchlist: z.record(z.array(z.string())), reward_risk: z.number().optional(), atr_period: z.number().optional(), volume_lots: z.number().optional(),
   tp_rr_fast: z.number().optional(), tp_rr_slow: z.number().optional(), sl_add_spread: z.boolean().optional(), sl_buffer_enabled: z.boolean().optional(),
   sl_buffer_pct: z.number().optional(), legin_size_multiple: z.number().optional(), legout_size_multiple: z.number().optional(),
-  legout_volume: z.enum(["gt", "gte", "lt", "any"]).optional(), size_multiple: z.number().optional() });
+  legout_volume: z.enum(["gt", "gte", "lt", "any"]).optional(), size_multiple: z.number().optional(),
+  entry_add_spread: z.boolean().optional(), symbol_buffers_enabled: z.boolean().optional(),
+  symbol_buffers: z.record(z.object({ entry: z.number().optional(), sl: z.number().optional() })).nullable().optional(),
+  sl_auto_pad_min: z.boolean().optional(), fresh_zone_filter: z.boolean().optional(), legout_rule: z.boolean().optional(),
+  order_ttl_enabled: z.boolean().optional(), order_ttl_candles: z.number().optional(), order_ttl_runaway: z.boolean().optional() });
 /** Trade rules editable from the dashboard. TP values are multiples of risk (entry-to-stop distance). */
-export type TradingSettings = { tpFast: number; tpSlow: number; slSpread: boolean; slBufferOn: boolean; slBufferPct: number; leginSize: number; legoutSize: number; legoutVolume: "gt" | "gte" | "lt" | "any" };
-export const DEFAULT_TRADING: TradingSettings = { tpFast: 2, tpSlow: 2, slSpread: false, slBufferOn: false, slBufferPct: 0.05, leginSize: 2, legoutSize: 2, legoutVolume: "gt" };
+export type TradingSettings = { tpFast: number; tpSlow: number; slSpread: boolean; slBufferOn: boolean; slBufferPct: number; leginSize: number; legoutSize: number; legoutVolume: "gt" | "gte" | "lt" | "any";
+  /** Tick boxes. Defaults here must match the cfg.get defaults in vps/app (patterns.py, engine.py). */
+  entrySpread: boolean; buffersOn: boolean; buffers: SymbolBuffers; autoPadSl: boolean; freshZone: boolean; legoutRule: boolean;
+  ttlOn: boolean; ttlCandles: number; ttlRunaway: boolean };
+export const DEFAULT_TRADING: TradingSettings = { tpFast: 2, tpSlow: 2, slSpread: false, slBufferOn: false, slBufferPct: 0.05, leginSize: 2, legoutSize: 2, legoutVolume: "gt",
+  entrySpread: false, buffersOn: true, buffers: {}, autoPadSl: true, freshZone: true, legoutRule: true, ttlOn: true, ttlCandles: 6, ttlRunaway: true };
+/** How many days of trades and failed setups the VPS keeps for the history tabs. */
+export const HISTORY_DAYS = 30;
 const num = z.coerce.number().nullable();
 const positionSchema = z.object({
   position_id: z.string(), symbol: z.string(), side: z.enum(["BUY", "SELL"]), lots: num, entry: num, sl: num, tp: num,
@@ -42,6 +52,10 @@ const signalSchema = z.object({
   code: z.enum(["RBR", "DBR", "DBD", "RBD"]), side: z.enum(["BUY", "SELL"]),
   boring_high: z.coerce.number(), boring_low: z.coerce.number(), limit_price: z.coerce.number(),
   sl: z.coerce.number(), tp: z.coerce.number(), status: z.string(), note: z.string().nullable(),
+  // Trade life, present on VPS builds with the trade ledger.
+  order_id: z.string().nullable().optional(), fill_price: z.number().nullable().optional(), filled_at: z.string().nullable().optional(),
+  exit_price: z.number().nullable().optional(), exit_at: z.string().nullable().optional(), exit_reason: z.string().nullable().optional(),
+  pnl: z.number().nullable().optional(),
 });
 const rejectionSchema = z.object({
   id: z.number(), created_at: z.string(), symbol: z.string(), timeframe: z.string(),
@@ -53,7 +67,24 @@ export type DisplayRejection = { id: string; symbol: string; tf: string; boringC
 export type Heartbeat = z.infer<typeof heartbeatSchema>;
 export type DisplaySignal = Omit<Signal, "status" | "legoutIndex" | "bodyRatioLegin" | "bodyRatioLegout"> & {
   status: string; legoutIndex?: 1 | 2 | 3; bodyRatioLegin?: number; bodyRatioLegout?: number; note?: string;
+  /** Broker order, fill and exit; pnl is realised, in account currency, including swap and commission. */
+  orderId?: string | null; fillPrice?: number | null; filledAt?: number | null; exitPrice?: number | null; exitAt?: number | null;
+  exitReason?: string | null; pnl?: number | null;
 };
+const when = (v: string | null | undefined) => (v ? Date.parse(v) : null);
+const toSignal = (row: z.infer<typeof signalSchema>): DisplaySignal => ({
+  id: `vps-${row.id}`, symbol: row.symbol, tf: timeframeLabel(row.timeframe), type: row.code, side: row.side,
+  boringHigh: row.boring_high, boringLow: row.boring_low, limit: row.limit_price, sl: row.sl, tp: row.tp,
+  rr: Math.abs(row.limit_price - row.sl) ? Number((Math.abs(row.tp - row.limit_price) / Math.abs(row.limit_price - row.sl)).toFixed(2)) : 0,
+  time: Date.parse(row.created_at), status: row.status.toUpperCase(), note: row.note ?? "",
+  orderId: row.order_id ?? null, fillPrice: row.fill_price ?? null, filledAt: when(row.filled_at), exitPrice: row.exit_price ?? null,
+  exitAt: when(row.exit_at), exitReason: row.exit_reason ?? null, pnl: row.pnl ?? null,
+});
+const toRejection = (row: z.infer<typeof rejectionSchema>): DisplayRejection => ({
+  id: `vps-r-${row.id}`, symbol: row.symbol, tf: timeframeLabel(row.timeframe), boringCount: row.boring_count ?? 0,
+  legoutCount: row.legout_count ?? 0, trLegin: row.tr_legin ?? undefined, atrLegin: row.atr_legin ?? undefined,
+  reason: row.reason, time: Date.parse(row.created_at),
+});
 export function timeframeLabel(tf: string): string {
   if (tf === "MN1") return "1 MN";
   const match = /^([SMHDW])(\d+)$/.exec(tf);
@@ -93,22 +124,32 @@ export async function readVps(base: string, key: string, signal: AbortSignal) {
   const parsedConfig = configSchema.parse(config);
   const watchlist = parsedConfig.watchlist;
   const atrPeriod = parsedConfig.atr_period ?? 14;
-  const signals: DisplaySignal[] = z.array(signalSchema).parse(rows).map(row => ({
-    id: `vps-${row.id}`, symbol: row.symbol, tf: timeframeLabel(row.timeframe), type: row.code, side: row.side,
-    boringHigh: row.boring_high, boringLow: row.boring_low, limit: row.limit_price, sl: row.sl, tp: row.tp,
-    rr: Math.abs(row.limit_price - row.sl) ? Number((Math.abs(row.tp - row.limit_price) / Math.abs(row.limit_price - row.sl)).toFixed(2)) : 0,
-    time: Date.parse(row.created_at), status: row.status.toUpperCase(), note: row.note ?? "",
-  }));
-  const rejections: DisplayRejection[] = z.array(rejectionSchema).parse(rejectRows).map(row => ({
-    id: `vps-r-${row.id}`, symbol: row.symbol, tf: timeframeLabel(row.timeframe), boringCount: row.boring_count ?? 0,
-    legoutCount: row.legout_count ?? 0, trLegin: row.tr_legin ?? undefined, atrLegin: row.atr_legin ?? undefined,
-    reason: row.reason, time: Date.parse(row.created_at),
-  }));
-  const c = parsedConfig, rr = c.reward_risk ?? DEFAULT_TRADING.tpFast;
+  const signals = z.array(signalSchema).parse(rows).map(toSignal);
+  const rejections = z.array(rejectionSchema).parse(rejectRows).map(toRejection);
+  const c = parsedConfig, D = DEFAULT_TRADING, rr = c.reward_risk ?? DEFAULT_TRADING.tpFast;
   const trading: TradingSettings = { tpFast: c.tp_rr_fast ?? rr, tpSlow: c.tp_rr_slow ?? rr, slSpread: c.sl_add_spread ?? false,
     slBufferOn: c.sl_buffer_enabled ?? false, slBufferPct: c.sl_buffer_pct ?? DEFAULT_TRADING.slBufferPct,
-    leginSize: c.legin_size_multiple ?? c.size_multiple ?? 2, legoutSize: c.legout_size_multiple ?? c.size_multiple ?? 2, legoutVolume: c.legout_volume ?? "gt" };
+    leginSize: c.legin_size_multiple ?? c.size_multiple ?? 2, legoutSize: c.legout_size_multiple ?? c.size_multiple ?? 2, legoutVolume: c.legout_volume ?? "gt",
+    entrySpread: c.entry_add_spread ?? D.entrySpread, buffersOn: c.symbol_buffers_enabled ?? D.buffersOn,
+    buffers: Object.fromEntries(Object.entries(c.symbol_buffers ?? {}).map(([k, b]) => [k, { entry: b.entry ?? 0, sl: b.sl ?? 0 }])),
+    autoPadSl: c.sl_auto_pad_min ?? D.autoPadSl, freshZone: c.fresh_zone_filter ?? D.freshZone, legoutRule: c.legout_rule ?? D.legoutRule,
+    ttlOn: c.order_ttl_enabled ?? D.ttlOn, ttlCandles: c.order_ttl_candles ?? D.ttlCandles, ttlRunaway: c.order_ttl_runaway ?? D.ttlRunaway };
   return { heartbeat, watchlist, signals, atrPeriod, rejections, volumeLots: parsedConfig.volume_lots ?? null, trading };
+}
+/** Trades or failed setups of the last `days` days (1–30), newest first. `complete` is false on a VPS build that
+ *  predates the 30-day history and can only return its latest rows. */
+export async function readHistory(base: string, key: string, kind: "signals", days: number, signal: AbortSignal): Promise<{ rows: DisplaySignal[]; complete: boolean }>;
+export async function readHistory(base: string, key: string, kind: "rejections", days: number, signal: AbortSignal): Promise<{ rows: DisplayRejection[]; complete: boolean }>;
+export async function readHistory(base: string, key: string, kind: "signals" | "rejections", days: number, signal: AbortSignal) {
+  const root = apiBase(base, window.location.origin);
+  const response = await fetch(`${root}${kind}?days=${Math.min(HISTORY_DAYS, Math.max(1, Math.round(days)))}&limit=50000`, { headers: { "X-API-Key": key.trim() }, signal, cache: "no-store", credentials: "omit", redirect: "error" });
+  if (response.status === 401) throw new Error("API key rejected.");
+  if (response.status === 404) throw new Error("History needs the latest VPS version. Run git pull and docker compose up -d --build on the VPS.");
+  if (!response.ok) throw new Error(`History request failed (${response.status}).`);
+  const data: unknown = await response.json();
+  if (kind === "rejections") return { rows: z.array(rejectionSchema).parse(data).map(toRejection), complete: true };
+  const parsed = z.array(signalSchema).parse(data);
+  return { rows: parsed.map(toSignal), complete: parsed.every((r) => r.order_id !== undefined) };
 }
 const SUPPORTED = new Set(["S1","S5","S10","S15","S30","S45","M1","M2","M3","M4","M5","M10","M15","M30","M45","M75","M125","H1","H2","H4","H12","D1","W1","MN1"]);
 /** "15 SEC" -> "S15", "1 HR" -> "H1"; null when the VPS engine cannot scan that timeframe. */
@@ -169,7 +210,9 @@ export async function saveVolume(base: string, key: string, lots: number) {
 export async function saveTrading(base: string, key: string, t: TradingSettings) {
   const root = apiBase(base, window.location.origin);
   const settings = { tp_rr_fast: t.tpFast, tp_rr_slow: t.tpSlow, sl_add_spread: t.slSpread, sl_buffer_enabled: t.slBufferOn,
-    sl_buffer_pct: t.slBufferPct, legin_size_multiple: t.leginSize, legout_size_multiple: t.legoutSize, legout_volume: t.legoutVolume };
+    sl_buffer_pct: t.slBufferPct, legin_size_multiple: t.leginSize, legout_size_multiple: t.legoutSize, legout_volume: t.legoutVolume,
+    entry_add_spread: t.entrySpread, symbol_buffers_enabled: t.buffersOn, symbol_buffers: t.buffers, sl_auto_pad_min: t.autoPadSl,
+    fresh_zone_filter: t.freshZone, legout_rule: t.legoutRule, order_ttl_enabled: t.ttlOn, order_ttl_candles: Math.round(t.ttlCandles), order_ttl_runaway: t.ttlRunaway };
   const response = await fetch(root + "config/trading", {
     method: "PUT", headers: { "X-API-Key": key.trim(), "Content-Type": "application/json" },
     body: JSON.stringify({ settings }), credentials: "omit", redirect: "error",

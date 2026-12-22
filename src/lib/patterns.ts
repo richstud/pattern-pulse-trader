@@ -39,7 +39,24 @@ export const BORING_MAX_BODY = 0.5;
 /** Candle size = wick to wick (high - low). */
 export const candleSize = (c: Candle) => c.h - c.l;
 export const MAX_LEGOUT = 3;
-export const LEGOUT_GAP = 0.001; // next legout open within 0.1% of previous legout close
+export const FRESH_LOOKBACK = 20; // candles before the legin checked by the fresh zone filter
+
+const FIAT = new Set(["USD", "EUR", "GBP", "JPY", "CHF", "AUD", "CAD", "NZD", "SGD", "HKD", "MXN", "ZAR", "TRY", "NOK", "SEK", "DKK", "PLN", "CNH", "HUF", "CZK"]);
+/** Unit a per-ticker buffer is typed in, and its size in price. Forex = pips, metals/crypto = quote currency, the rest = points.
+ *  Mirrored by buffer_unit in vps/app/patterns.py. */
+export function bufferUnit(symbol: string): { unit: string; size: number } {
+  const s = symbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const quote = s.slice(3, 6);
+  if (s.length === 6 && FIAT.has(s.slice(0, 3)) && FIAT.has(quote)) return { unit: "pips", size: quote === "JPY" || quote === "HUF" ? 0.01 : 0.0001 };
+  if (s.length >= 6 && /^[A-Z]+$/.test(s) && FIAT.has(s.slice(-3))) return { unit: s.slice(-3), size: 1 };
+  return { unit: "points", size: 1 };
+}
+export type SymbolBuffers = Record<string, { entry: number; sl: number }>;
+/** Per-ticker entry and stop buffers converted from their natural unit to price. */
+export function symbolPads(symbol: string, on: boolean, buffers: SymbolBuffers) {
+  const b = on ? buffers[symbol] : undefined, size = bufferUnit(symbol).size;
+  return { entryPad: Math.max(0, b?.entry ?? 0) * size, slPad: Math.max(0, b?.sl ?? 0) * size };
+}
 
 export type VolumeMode = "gt" | "gte" | "lt" | "any";
 export const VOLUME_LABEL: Record<VolumeMode, string> = { gt: "> legin", gte: "≥ legin", lt: "< legin", any: "any" };
@@ -55,6 +72,11 @@ export type LblOptions = {
   spread?: number;         // ask − bid, price units
   slBufferOn?: boolean;    // add custom buffer to the stop
   slBufferPct?: number;    // % of the zone border price
+  entrySpread?: boolean;   // move the limit entry toward the market by the live spread
+  entryPad?: number;       // per-ticker entry buffer, price units (moves the limit toward the market)
+  slPad?: number;          // per-ticker stop buffer, price units
+  legoutRule?: boolean;    // legout #2/#3 open at or beyond the previous close and never touch the entry edge (default on)
+  freshZone?: boolean;     // reject zones price already traded in during the FRESH_LOOKBACK candles before the legin (default on)
 };
 
 export type Rejection = {
@@ -93,6 +115,11 @@ export function evaluateAt(candles: Candle[], i: number, rrMultiple = 2, period 
     return fail("Boring zone has zero or invalid wick-to-wick size", start);
   const inUp = legin.c > legin.o, pre = candles[i - 1]!;
   if (inUp ? !(pre.c > pre.o) : !(pre.c < pre.o)) return fail("Pre-legin candle does not match legin direction", start);
+  if (opts.freshZone ?? true) for (let k = Math.max(0, i - FRESH_LOOKBACK); k < i; k++) {
+    const p = candles[k]!;
+    if (p.h >= zoneL && p.l <= zoneH) return fail(`Fresh zone filter: price already traded in this zone ${i - k} candle(s) before the legin`, start);
+  }
+  const legoutRule = opts.legoutRule ?? true;
   const up = candles[start]!.c > candles[start]!.o;
   let total = 0;
   for (let k = 1; k <= MAX_LEGOUT; k++) {
@@ -100,8 +127,12 @@ export function evaluateAt(candles: Candle[], i: number, rrMultiple = 2, period 
     if (!out) return null; // legout still forming
     if (k > 1) {
       const prev = candles[oi - 1]!;
-      if ((out.c > out.o) !== up || Math.abs(out.o - prev.c) > LEGOUT_GAP * prev.c)
+      if ((out.c > out.o) !== up)
         return fail(`Legout size ${total.toFixed(5)} < ${legoutSize}× legin ${sizeIn.toFixed(5)} (legout #${k} not a continuation)`, oi, k - 1);
+      if (legoutRule && (up ? out.o < prev.c : out.o > prev.c))
+        return fail(`Legout #${k} opened ${up ? "below" : "above"} legout #${k - 1} close`, oi, k);
+      if (legoutRule && (up ? out.l <= zoneH : out.h >= zoneL))
+        return fail(`Legout #${k} wick touched boring ${up ? "high" : "low"}`, oi, k);
     }
     if (up ? out.l <= zoneL : out.h >= zoneH) return fail(`Legout #${k} breached base zone boundary`, oi, k);
     const tr = trueRange(out, candles[oi - 1]!), atr = atrs[oi]!;
@@ -133,13 +164,16 @@ export function rejectionsLatest(candles: Candle[], rrMultiple = 2, period = 14,
   return out;
 }
 
-/** Entry stays on the zone border. Stop = opposite border, optionally padded by spread and/or a % of that border price.
- *  Take profit = entry ± rrMultiple × risk, where risk includes the padding. */
+/** Entry = zone border, optionally moved toward the market by the live spread and a per-ticker buffer.
+ *  Stop = opposite border, optionally padded by spread, a % of that border price and a per-ticker buffer.
+ *  Take profit = entry ± rrMultiple × risk, where risk includes every padding. */
 export function orderLevels(type: PatternType, boringHigh: number, boringLow: number, rrMultiple = 2, opts: LblOptions = {}) {
   const bull = type === "RBR" || type === "DBR";
-  const limit = bull ? boringHigh : boringLow;
+  const spread = Math.max(0, opts.spread ?? 0);
+  const entryPad = (opts.entrySpread ? spread : 0) + Math.max(0, opts.entryPad ?? 0);
+  const limit = bull ? boringHigh + entryPad : boringLow - entryPad;
   const border = bull ? boringLow : boringHigh;
-  const pad = (opts.slSpread ? Math.max(0, opts.spread ?? 0) : 0) + (opts.slBufferOn ? Math.abs(border) * Math.max(0, opts.slBufferPct ?? 0) / 100 : 0);
+  const pad = (opts.slSpread ? spread : 0) + (opts.slBufferOn ? Math.abs(border) * Math.max(0, opts.slBufferPct ?? 0) / 100 : 0) + Math.max(0, opts.slPad ?? 0);
   const sl = bull ? border - pad : border + pad;
   const risk = Math.abs(limit - sl);
   const tp = bull ? limit + risk * rrMultiple : limit - risk * rrMultiple;

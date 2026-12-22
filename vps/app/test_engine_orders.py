@@ -49,6 +49,10 @@ class SubmissionFlowTest(unittest.TestCase):
     def setUp(self):
         self.row = {"status": "pending", "note": "", "order_id": None}
         self.sent = []
+        self.closed = []
+        self.ttl_rows = []
+        for store in (engine_mod := self.engine).cancel_sent, engine_mod.cancel_notes, engine_mod.cancel_failed, engine_mod.ttl_closest, engine_mod.order_notes:
+            store.clear()
         self.deferred = Deferred()
         engine = self.engine
         engine.pending_orders.clear()
@@ -59,8 +63,8 @@ class SubmissionFlowTest(unittest.TestCase):
 
         class Storage:
             rowcount = 0
-            def execute(inner, sql, args):
-                if sql.startswith("update signals"):
+            def execute(inner, sql, args=()):
+                if sql.startswith("update signals set status="):
                     status, note, order_id, signal_id = args
                     self.assertEqual(signal_id, 3)
                     if "and status in" not in sql or self.row["status"] in ("pending", "submitting", "unknown"):
@@ -68,9 +72,18 @@ class SubmissionFlowTest(unittest.TestCase):
                         inner.rowcount = 1
                     else:
                         inner.rowcount = 0
+                elif sql.startswith("update signals set note="):
+                    self.row["note"] = args[0]
+                elif sql.startswith("update signals set exit_price="):
+                    self.closed.append(args)
+                elif sql.startswith("select id, side, sl, tp"):
+                    inner.one = (3, "BUY", 43.60, 43.66)
                 return inner
+            one = None
             def fetchone(inner):
-                return (3,) if self.row["order_id"] else None
+                return inner.one or ((3,) if self.row["order_id"] else None)
+            def fetchall(inner):
+                return self.ttl_rows
         @contextmanager
         def conn():
             yield Storage()
@@ -184,6 +197,84 @@ class SubmissionFlowTest(unittest.TestCase):
             self.engine.on_disconnected(None, "socket lost")
         exit_process.assert_called_once_with(1)
         self.assertEqual(self.engine.pending_orders, {})
+
+    def working_limit(self, age):
+        self.engine.ready = True
+        self.addCleanup(setattr, self.engine, "ready", False)
+        self.engine.CFG.update(order_ttl_enabled=True, order_ttl_candles=6, order_ttl_runaway=True)
+        self.row.update(status="accepted", order_id="123")
+        self.ttl_rows = [(3, "LTCUSD", "M1", "BUY", 43.62, 43.60, "123", age)]
+
+    def test_limit_younger_than_six_candles_is_left_working(self):
+        self.working_limit(359.0)
+        self.engine.check_ttl()
+        self.assertEqual(self.sent, [])
+
+    def test_expired_limit_is_cancelled_only_when_the_broker_confirms(self):
+        from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOACancelOrderReq
+        self.working_limit(360.0)
+        self.engine.check_ttl()
+        request, options = self.sent[0]
+        self.assertIsInstance(request, ProtoOACancelOrderReq)
+        self.assertEqual((request.orderId, options["clientMsgId"]), (123, "TTL-3"))
+        self.assertEqual(self.row["status"], "accepted")
+        self.engine.check_ttl()
+        self.assertEqual(len(self.sent), 1)  # one cancel request, not one per check
+        self.deferred.callback(self.event("ORDER_CANCELLED"))
+        self.assertEqual(self.row["status"], "cancelled")
+        self.assertEqual(self.row["note"], "Expired: not filled within 6 candles")
+
+    def test_order_expiry_switched_off_never_cancels(self):
+        self.working_limit(99999.0)
+        self.engine.CFG["order_ttl_enabled"] = False
+        self.engine.check_ttl()
+        self.assertEqual(self.sent, [])
+
+    def test_refused_cancel_never_marks_the_trade_rejected(self):
+        self.working_limit(360.0)
+        self.engine.check_ttl()
+        refusal = ProtoOAOrderErrorEvent(ctidTraderAccountId=1, errorCode="ORDER_NOT_FOUND", description="gone", orderId=123)
+        self.engine.on_message(None, envelope(refusal, clientMsgId="TTL-3"))
+        self.deferred.callback(envelope(refusal, clientMsgId="TTL-3"))
+        self.assertEqual(self.row["status"], "accepted")
+        self.assertIn("refused the cancel", self.row["note"])
+        self.engine.cancel_sent.clear()
+        self.engine.check_ttl()
+        self.assertEqual(len(self.sent), 1)
+
+    def test_widened_stop_is_sent_and_explained_when_auto_pad_is_on(self):
+        self.engine.symbols["LTCUSD"]["slDistance"] = 5
+        self.engine.CFG["sl_auto_pad_min"] = True
+        self.submit()
+        request, _ = self.sent[0]
+        self.assertEqual((request.limitPrice, request.stopLoss, request.takeProfit), (43.62, 43.57, 43.72))
+        self.deferred.callback(self.event("ORDER_ACCEPTED"))
+        self.assertIn("Stop widened", self.row["note"])
+
+    def test_tight_stop_is_rejected_locally_when_auto_pad_is_off(self):
+        self.engine.symbols["LTCUSD"]["slDistance"] = 5
+        self.engine.CFG["sl_auto_pad_min"] = False
+        self.submit()
+        self.assertEqual(self.sent, [])
+        self.assertIn("slDistance below broker minimum", self.row["note"])
+
+    def test_take_profit_exit_is_saved_with_price_reason_and_pnl(self):
+        event = ProtoOAExecutionEvent(ctidTraderAccountId=1, executionType=ProtoOAExecutionType.Value("ORDER_FILLED"))
+        for part in (event.order, event.position):
+            part.tradeData.symbolId, part.tradeData.volume, part.tradeData.tradeSide = 2, 10, 2
+        event.order.orderId, event.order.orderType, event.order.orderStatus = 555, 4, 2  # stop-loss/take-profit order
+        event.position.positionId, event.position.positionStatus, event.position.swap = 77, 2, 0  # closed
+        d = event.deal
+        d.dealId, d.orderId, d.positionId, d.volume, d.filledVolume, d.symbolId = 9, 555, 77, 10, 10, 2
+        d.createTimestamp, d.executionTimestamp, d.tradeSide, d.dealStatus, d.executionPrice = 1000, 2000, 2, 2, 43.66
+        c = d.closePositionDetail
+        c.entryPrice, c.grossProfit, c.swap, c.commission, c.balance, c.moneyDigits = 43.62, 400, 0, -20, 100000, 2
+        self.row.update(status="filled", order_id="123")
+        self.engine.on_message(None, ProtoMessage(payloadType=event.payloadType, payload=event.SerializeToString()))
+        price, ts, reason, pnl, tag, closed, signal_id = self.closed[0]
+        self.assertEqual((price, ts, reason, tag, closed, signal_id), (43.66, 2000, "TP hit", ",9,", True, 3))
+        self.assertAlmostEqual(pnl, 3.80)
+        self.assertEqual(self.row["status"], "filled")  # the entry order's own status row is not re-written as rejected/unknown
 
     def test_disconnect_does_not_overwrite_confirmed_fill(self):
         self.row.update(status="filled", order_id="123")

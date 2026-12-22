@@ -59,3 +59,17 @@ Offline regression tests (from `vps/`, with `requirements.txt` installed):
 python -m unittest app.test_orders app.test_engine_orders app.test_positions -v
 ```
 Tests use real protocol messages with fake broker transport/storage; they do not place trades.
+
+## Tick-box rules, order expiry and 30-day history
+
+This release changes the API, the engine and the database columns, so rebuild every service:
+
+```bash
+cd /opt/trading-bot && git pull && cd vps && docker compose up -d --build && docker compose logs --tail=80 engine
+```
+
+New optional settings are saved from the dashboard (Rules tab) into `config.yaml` and apply without a restart. With no
+saved value the engine uses: spread on entry off, spread on stop off, per-ticker buffers on (all 0), widen stop to broker
+minimum on, fresh zone filter on, leg-out momentum rule on, order expiry on (6 candles, 1.5R runaway).
+Order expiry also applies to limit orders that were already working before the update.
+Failed setups older than 35 days are deleted hourly; trades are kept.

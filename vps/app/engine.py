@@ -8,11 +8,13 @@ from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAApplicationAuthReq, ProtoOAAccountAuthReq, ProtoOASymbolsListReq,
     ProtoOASymbolByIdReq, ProtoOAGetTrendbarsReq, ProtoOANewOrderReq, ProtoOAErrorRes,
     ProtoOAGetAccountListByAccessTokenReq, ProtoOASubscribeSpotsReq, ProtoOASpotEvent,
-    ProtoOAOrderErrorEvent, ProtoOAExecutionEvent, ProtoOAReconcileReq)
-from ctrader_open_api.messages.OpenApiModelMessages_pb2 import ProtoOATrendbarPeriod, ProtoOAOrderType, ProtoOATradeSide
+    ProtoOAOrderErrorEvent, ProtoOAExecutionEvent, ProtoOAReconcileReq, ProtoOACancelOrderReq, ProtoOADealListReq)
+from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
+    ProtoOATrendbarPeriod, ProtoOAOrderType, ProtoOATradeSide, ProtoOAPositionStatus)
 from . import db
 from .patterns import evaluate, MAX_BORING, MAX_LEGOUT
-from .orders import order_volume, order_prices, order_outcome
+from .orders import (order_volume, order_prices, order_outcome, widen_stop, expiry_reason, fill_details,
+                     close_details, exit_reason)
 from .positions import floating_pnl, position_rows, bar_start, bar_end
 
 os.makedirs("logs", exist_ok=True)
@@ -24,7 +26,10 @@ CFG = yaml.safe_load(open("config.yaml"))
 CFG_MTIME = os.path.getmtime("config.yaml")
 
 LIVE_KEYS = ("volume_lots", "reward_risk", "tp_rr_fast", "tp_rr_slow", "sl_add_spread", "sl_buffer_enabled",
-             "sl_buffer_pct", "legin_size_multiple", "legout_size_multiple", "legout_volume")  # applied without a restart
+             "sl_buffer_pct", "legin_size_multiple", "legout_size_multiple", "legout_volume", "entry_add_spread",
+             "symbol_buffers_enabled", "symbol_buffers", "sl_auto_pad_min", "fresh_zone_filter", "legout_rule",
+             "order_ttl_enabled", "order_ttl_candles", "order_ttl_runaway")  # applied without a restart
+RUNAWAY_R = 1.5    # cancel an unfilled limit once price runs this many R away from its closest approach
 
 def watch_config():
     """Apply a new trade size in place; restart (Docker brings the engine back) for scan changes."""
@@ -63,6 +68,12 @@ pending_orders = {}  # clientMsgId -> signal id; never automatically retry an un
 by_symbol_id = {}  # symbolId -> name (watchlist symbols)
 all_names = {}     # symbolId -> name (every account symbol, for positions)
 open_positions = {}  # positionId -> broker position snapshot
+reconciled = False   # open_positions has been read from the broker at least once
+order_notes = {}     # signal id -> extra note kept on the order (e.g. stop widened to broker minimum)
+ttl_closest = {}     # order id -> price nearest the entry since tracking began (lowest ask BUY / highest bid SELL)
+cancel_sent = {}     # order id -> time of the last cancel request
+cancel_notes = {}    # order id -> reason shown once the broker confirms the cancel
+cancel_failed = set()  # order ids the broker refused to cancel; never asked again
 MAX_TICK_BARS = 200
 
 client = Client(HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
@@ -373,7 +384,7 @@ def scan_bars(sym, tf, bars):
     for i in range(last - 1, max(0, last - MAX_BORING - MAX_LEGOUT - 2), -1):
         q = quotes.get(sym) or {}
         spread = q["ask"] - q["bid"] if "ask" in q and "bid" in q else 0.0
-        r = evaluate(bars, i, CFG, spread, TF_SECS.get(tf))
+        r = evaluate(bars, i, CFG, spread, TF_SECS.get(tf), sym)
         if not r or r["end_index"] != last:
             continue
         if r["ok"]:
@@ -403,6 +414,12 @@ def save(sym, tf, s):
         place(row[0], sym, s)
 
 def update_order(sig_id, status, note, order_id=None):
+    if status == "cancelled" and order_id in cancel_notes:
+        note = cancel_notes.pop(order_id)
+    if sig_id in order_notes and status in ("submitting", "accepted", "filled", "partially_filled"):
+        note = f"{note} · {order_notes[sig_id]}"
+    if status not in ("submitting", "accepted"):
+        order_notes.pop(sig_id, None)
     if order_id and status in ("accepted", "filled", "partially_filled"):
         note = f"{note} · Broker order #{order_id}"
     with db.conn() as c:
@@ -417,6 +434,14 @@ def update_order(sig_id, status, note, order_id=None):
 def handle_order_message(msg, sig_id=None):
     m = Protobuf.extract(msg)
     if hasattr(m, "ctidTraderAccountId") and m.HasField("ctidTraderAccountId") and m.ctidTraderAccountId != ACC:
+        return
+    if isinstance(m, (ProtoOAErrorRes, ProtoOAOrderErrorEvent)) and (msg.clientMsgId.startswith("TTL-") or (
+            isinstance(m, ProtoOAOrderErrorEvent) and m.HasField("orderId") and str(m.orderId) in cancel_sent)):
+        return  # a refused cancel must never mark the trade itself rejected; cancel_order records it
+    if isinstance(m, ProtoOAExecutionEvent) and m.HasField("deal") and m.deal.HasField("closePositionDetail"):
+        record_close(close_details(m.deal),
+                     m.HasField("order") and m.order.orderType == ProtoOAOrderType.Value("STOP_LOSS_TAKE_PROFIT"),
+                     not m.HasField("position") or m.position.positionStatus == ProtoOAPositionStatus.Value("POSITION_STATUS_CLOSED"))
         return
     if sig_id is None:
         sig_id = pending_orders.get(msg.clientMsgId)
@@ -437,13 +462,137 @@ def handle_order_message(msg, sig_id=None):
     if outcome:
         update_order(sig_id, *outcome)
         pending_orders.pop(f"LBL-{sig_id}", None)
+        if outcome[0] in ("filled", "partially_filled") and isinstance(m, ProtoOAExecutionEvent):
+            record_fill(sig_id, fill_details(m))
     else:
         update_order(sig_id, "unknown", "No broker order acknowledgement; check cTrader before retrying")
 
+def record_fill(sig_id, f):
+    if not f:
+        return
+    with db.conn() as c:
+        c.execute("""update signals set position_id=coalesce(%s, position_id), fill_price=coalesce(%s, fill_price),
+            filled_at=coalesce(to_timestamp(%s::double precision / 1000), filled_at) where id=%s""",
+                  (f["position_id"], f["price"], f["ts"], sig_id))
+
+def record_close(d, protective=False, closed=True):
+    """Save the exit of a scanner trade: price, time, TP/SL reason and realised PnL. Each closing deal counts once."""
+    if not d:
+        return
+    tag = f",{d['deal_id']},"
+    with db.conn() as c:
+        row = c.execute("select id, side, sl, tp from signals where position_id=%s and position(%s in exit_deals)=0",
+                        (d["position_id"], tag)).fetchone()
+        if not row:
+            return
+        reason = exit_reason(row[1], d["price"], row[2], row[3], protective)
+        c.execute("""update signals set exit_price=%s, exit_at=to_timestamp(%s::double precision / 1000), exit_reason=%s,
+            pnl=coalesce(pnl, 0) + %s, exit_deals=exit_deals || %s,
+            status=case when %s then 'closed' else status end where id=%s""",
+                  (d["price"], d["ts"], reason, d["pnl"], tag, bool(closed), row[0]))
+    log.info("CLOSED signal %s position %s %s pnl=%.2f", row[0], d["position_id"], reason, d["pnl"])
+
+def set_note(sig_id, note):
+    with db.conn() as c:
+        c.execute("update signals set note=%s where id=%s", (note, sig_id))
+
+def cancel_order(sig_id, order_id, reason):
+    """Ask the broker to cancel a still-unfilled limit. Only an explicit ORDER_CANCELLED event changes the status."""
+    cancel_sent[order_id] = time.time()
+    cancel_notes[order_id] = reason
+    log.info("cancelling order %s (signal %s): %s", order_id, sig_id, reason)
+    def done(m):
+        x = Protobuf.extract(m)
+        if isinstance(x, (ProtoOAErrorRes, ProtoOAOrderErrorEvent)):
+            cancel_failed.add(order_id)
+            cancel_notes.pop(order_id, None)
+            log.warning("cancel of order %s refused: %s: %s", order_id, x.errorCode, x.description)
+            set_note(sig_id, f"{reason}, but the broker refused the cancel ({x.errorCode}); check cTrader")
+            return
+        handle_order_message(m, sig_id)
+    def failed(f):
+        log.warning("cancel of order %s not confirmed: %s", order_id, f.getErrorMessage())
+        return None
+    try:
+        d = client.send(ProtoOACancelOrderReq(ctidTraderAccountId=ACC, orderId=int(order_id)),
+                        clientMsgId=f"TTL-{sig_id}", responseTimeoutInSeconds=15)
+        d.addCallback(done)
+        d.addErrback(failed)
+    except Exception as e:
+        log.warning("cancel of order %s could not be sent: %s", order_id, e)
+
+def check_ttl():
+    """Order expiry (user-enabled): cancel limits unfilled after N candles, or once price has run away."""
+    if not ready or not CFG.get("order_ttl_enabled", True):
+        return
+    candles = int(CFG.get("order_ttl_candles", 6))
+    runaway = RUNAWAY_R if CFG.get("order_ttl_runaway", True) else None
+    try:
+        with db.conn() as c:
+            rows = c.execute("""select id, symbol, timeframe, side, limit_price, sl, order_id,
+                extract(epoch from now() - created_at) from signals
+                where status='accepted' and order_id is not null""").fetchall()
+    except Exception as e:
+        log.warning("order expiry check failed: %s", e)
+        return
+    now, live = time.time(), set()
+    for sig_id, sym, tf, side, limit, sl, order_id, age in rows:
+        live.add(order_id)
+        q = quotes.get(sym) or {}
+        px = q.get("ask") if side == "BUY" else q.get("bid")
+        if px is not None:
+            old = ttl_closest.get(order_id)
+            ttl_closest[order_id] = px if old is None else min(old, px) if side == "BUY" else max(old, px)
+        reason = expiry_reason(side, abs(limit - sl), float(age), TF_SECS.get(tf), ttl_closest.get(order_id), q, now,
+                               candles, runaway)
+        if reason and order_id not in cancel_failed and now - cancel_sent.get(order_id, 0) > 60:
+            cancel_order(sig_id, order_id, reason)
+    for k in [k for k in ttl_closest if k not in live]:
+        del ttl_closest[k]
+
+def backfill_closes():
+    """Exits that happened while the engine was offline: read the broker's deal history for filled scanner trades
+    whose position is no longer open."""
+    if not ready or not reconciled:
+        return
+    try:
+        with db.conn() as c:
+            rows = c.execute("""select position_id, extract(epoch from coalesce(filled_at, created_at)) * 1000 from signals
+                where status in ('filled','partially_filled') and position_id is not null
+                and created_at > now() - interval '30 days'""").fetchall()
+    except Exception as e:
+        log.warning("exit backfill failed: %s", e)
+        return
+    missing = {pid: ts for pid, ts in rows if pid not in open_positions}
+    if not missing:
+        return
+    now = int(time.time() * 1000)
+    start = max(int(min(missing.values())) - 60000, now - 7 * 86400 * 1000 + 60000)  # broker allows one week per request
+    def got(m):
+        try:
+            res = check(m)
+        except RuntimeError as e:
+            log.warning("deal history failed: %s", e); return
+        for deal in res.deal:
+            if str(deal.positionId) in missing:
+                record_close(close_details(deal))
+    send(ProtoOADealListReq(ctidTraderAccountId=ACC, fromTimestamp=start, toTimestamp=now, maxRows=1000)).addCallbacks(got, lambda f: None)
+
+def prune_history():
+    try:
+        n = db.prune()
+        if n:
+            log.info("removed %d failed setups older than %d days", n, db.PRUNE_DAYS)
+    except Exception as e:
+        log.warning("history cleanup failed: %s", e)
+
 def place(sig_id, sym, s):
+    widened = None
     try:
         info = symbols[sym]
         vol = order_volume(CFG["volume_lots"], info)
+        if CFG.get("sl_auto_pad_min", True):
+            s, widened = widen_stop(s, info)
         entry, sl, tp = order_prices(s, info, quotes.get(sym), time.time())
         req = ProtoOANewOrderReq(ctidTraderAccountId=ACC, symbolId=info["id"],
             orderType=ProtoOAOrderType.Value("LIMIT"),
@@ -453,6 +602,10 @@ def place(sig_id, sym, s):
     except (ValueError, KeyError, ArithmeticError) as e:
         update_order(sig_id, "rejected", f"Local validation: {e}")
         return
+    if widened:
+        order_notes[sig_id] = widened
+        with db.conn() as c:
+            c.execute("update signals set sl=%s, tp=%s where id=%s", (sl, tp, sig_id))
     request_id = f"LBL-{sig_id}"
     pending_orders[request_id] = sig_id
     update_order(sig_id, "submitting", "Awaiting broker confirmation")
@@ -475,10 +628,12 @@ def reconcile():
     if not ready:
         return
     def got(m):
+        global reconciled
         try:
             res = check(m)
         except RuntimeError as e:
             log.warning("reconcile failed: %s", e); return
+        reconciled = True
         open_positions.clear()
         open_positions.update(position_rows(res.position, all_names, symbols))
     send(ProtoOAReconcileReq(ctidTraderAccountId=ACC)).addCallbacks(got, lambda f: None)
@@ -519,5 +674,8 @@ if __name__ == "__main__":
     task.LoopingCall(watch_config).start(3.0)
     task.LoopingCall(reconcile).start(5.0)
     task.LoopingCall(publish_positions).start(1.0)
+    task.LoopingCall(check_ttl).start(2.0)
+    task.LoopingCall(backfill_closes).start(120.0, now=False)
+    task.LoopingCall(prune_history).start(3600.0)
     task.LoopingCall(lambda: ready and beat(True, f"{len(symbols)} symbols, auto_execute={AUTO}")).start(30.0)
     reactor.run()

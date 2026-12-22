@@ -31,7 +31,24 @@ def size(c):
 MAX_BORING = 3
 MAX_LEGOUT = 3
 BORING_MAX_BODY = 0.5
-LEGOUT_GAP = 0.001  # next legout open within 0.1% of previous legout close
+FRESH_LOOKBACK = 20  # candles before the legin checked by the fresh zone filter
+FIAT = {"USD", "EUR", "GBP", "JPY", "CHF", "AUD", "CAD", "NZD", "SGD", "HKD", "MXN", "ZAR", "TRY", "NOK", "SEK", "DKK",
+        "PLN", "CNH", "HUF", "CZK"}
+
+def buffer_unit(symbol):
+    """(unit, size in price) a per-ticker buffer is typed in: forex = pips, metals/crypto = quote currency, rest = points."""
+    s = "".join(ch for ch in symbol.upper() if ch.isascii() and ch.isalnum())
+    if len(s) == 6 and s[:3] in FIAT and s[3:] in FIAT:
+        return "pips", 0.01 if s[3:] in ("JPY", "HUF") else 0.0001
+    if len(s) >= 6 and s.isalpha() and s[-3:] in FIAT:
+        return s[-3:], 1
+    return "points", 1
+
+def symbol_pads(cfg, sym):
+    """Per-ticker (entry, stop) buffers converted from their natural unit to price."""
+    b = (cfg.get("symbol_buffers") or {}).get(sym) if sym and cfg.get("symbol_buffers_enabled", True) else None
+    size = buffer_unit(sym)[1] if sym else 1
+    return max(0.0, float((b or {}).get("entry", 0) or 0)) * size, max(0.0, float((b or {}).get("sl", 0) or 0)) * size
 VOLUME_LABEL = {"gt": "> legin", "gte": "≥ legin", "lt": "< legin", "any": "any"}
 
 def volume_ok(mode, out, legin):
@@ -43,17 +60,21 @@ def tp_multiple(cfg, tf_secs):
         return base
     return cfg.get("tp_rr_fast", base) if tf_secs < 300 else cfg.get("tp_rr_slow", base)
 
-def order_levels(up, zh, zl, rr, cfg, spread=0.0):
-    """Entry on the zone border; stop on the opposite border padded by optional spread and % buffer; TP = rr x risk."""
-    limit, border = (zh, zl) if up else (zl, zh)
-    pad = (max(0.0, spread) if cfg.get("sl_add_spread") else 0.0) + \
+def order_levels(up, zh, zl, rr, cfg, spread=0.0, sym=None):
+    """Entry = zone border moved toward the market by optional spread and per-ticker buffer; stop = opposite border
+    padded by optional spread, % buffer and per-ticker buffer; TP = rr x risk (risk includes every padding)."""
+    spread = max(0.0, spread)
+    entry_buf, sl_buf = symbol_pads(cfg, sym)
+    entry_pad = (spread if cfg.get("entry_add_spread") else 0.0) + entry_buf
+    limit, border = (zh + entry_pad, zl) if up else (zl - entry_pad, zh)
+    pad = (spread if cfg.get("sl_add_spread") else 0.0) + sl_buf + \
           (abs(border) * max(0.0, cfg.get("sl_buffer_pct", 0.0)) / 100 if cfg.get("sl_buffer_enabled") else 0.0)
     sl = border - pad if up else border + pad
     risk = abs(limit - sl)
     tp = limit + risk * rr if up else limit - risk * rr
     return limit, sl, tp
 
-def evaluate(cs, i, cfg, spread=0.0, tf_secs=None):
+def evaluate(cs, i, cfg, spread=0.0, tf_secs=None, sym=None):
     """i = legin index. None = no candidate; {"ok": True, ...signal} or {"ok": False, "reason": ...}."""
     if i < 1 or i >= len(cs):
         return None
@@ -97,6 +118,11 @@ def evaluate(cs, i, cfg, spread=0.0, tf_secs=None):
     in_up, pre = li["c"] > li["o"], cs[i - 1]
     if not (pre["c"] > pre["o"] if in_up else pre["c"] < pre["o"]):
         return fail("Pre-legin candle does not match legin direction", start)
+    if cfg.get("fresh_zone_filter", True):
+        for k in range(max(0, i - FRESH_LOOKBACK), i):
+            if cs[k]["h"] >= zl and cs[k]["l"] <= zh:
+                return fail(f"Fresh zone filter: price already traded in this zone {i - k} candle(s) before the legin", start)
+    legout_rule = cfg.get("legout_rule", True)
     up = cs[start]["c"] > cs[start]["o"]
     total = 0.0
     for k in range(1, MAX_LEGOUT + 1):
@@ -106,8 +132,12 @@ def evaluate(cs, i, cfg, spread=0.0, tf_secs=None):
         o = cs[j]
         if k > 1:
             p = cs[j - 1]
-            if (o["c"] > o["o"]) != up or abs(o["o"] - p["c"]) > LEGOUT_GAP * p["c"]:
+            if (o["c"] > o["o"]) != up:
                 return fail(f"Legout size {total:.5f} < {osm:g}× legin {s_in:.5f} (legout #{k} not a continuation)", j, k - 1)
+            if legout_rule and ((o["o"] < p["c"]) if up else (o["o"] > p["c"])):
+                return fail(f"Legout #{k} opened {'below' if up else 'above'} legout #{k - 1} close", j, k)
+            if legout_rule and ((o["l"] <= zh) if up else (o["h"] >= zl)):
+                return fail(f"Legout #{k} wick touched boring {'high' if up else 'low'}", j, k)
         if (o["l"] <= zl) if up else (o["h"] >= zh):
             return fail(f"Legout #{k} breached base zone boundary", j, k)
         o_tr, o_atr = tr(o, cs[j - 1]), atrs[j]
@@ -120,12 +150,12 @@ def evaluate(cs, i, cfg, spread=0.0, tf_secs=None):
         total += size(o)
         if total >= osm * s_in:
             code = ("RBR" if in_up else "DBR") if up else ("RBD" if in_up else "DBD")
-            limit, sl, tp = order_levels(up, zh, zl, tp_multiple(cfg, tf_secs), cfg, spread)
+            limit, sl, tp = order_levels(up, zh, zl, tp_multiple(cfg, tf_secs), cfg, spread, sym)
             return {"ok": True, "code": code, "side": "BUY" if up else "SELL", "limit": limit,
                     "sl": sl, "tp": tp, "boring_high": zh, "boring_low": zl, "boring_count": nb,
                     "base_ts": cs[i + nb]["t"], "legout_offset": k, "end_index": j}
     return fail(f"Legout size {total:.5f} < {osm:g}× legin {s_in:.5f} after {MAX_LEGOUT} candles", start + MAX_LEGOUT - 1, MAX_LEGOUT)
 
-def detect(cs, i, cfg, spread=0.0, tf_secs=None):
-    r = evaluate(cs, i, cfg, spread, tf_secs)
+def detect(cs, i, cfg, spread=0.0, tf_secs=None, sym=None):
+    r = evaluate(cs, i, cfg, spread, tf_secs, sym)
     return r if r and r["ok"] else None

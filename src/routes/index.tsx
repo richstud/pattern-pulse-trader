@@ -8,7 +8,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { scanLatest, rejectionsLatest, gradeBody, tpMultipleFor, VOLUME_LABEL, type VolumeMode, type Candle, type Signal } from "@/lib/patterns";
+import { scanLatest, rejectionsLatest, gradeBody, tpMultipleFor, bufferUnit, symbolPads, FRESH_LOOKBACK, VOLUME_LABEL, type VolumeMode, type Candle, type Signal } from "@/lib/patterns";
+import { TradeLedger, DetectedHistory } from "@/components/history-tabs";
 import { SYMBOLS, SYMBOL_GROUPS, TIMEFRAMES, MAX_SYMBOLS, MAX_TIMEFRAMES, seedCandles, advance, digits } from "@/lib/mock-feed";
 import { readVps, readPositions, pnlTotals, saveVolume, type Position, saveWatchlist, saveAtrPeriod, saveTrading, timeframeSeconds, DEFAULT_TRADING, type TradingSettings, timeframeCode, heartbeatFresh, timeframeLabel, type Heartbeat, type DisplaySignal, type DisplayRejection } from "@/lib/vps-feed";
 import { deployFiles } from "@/lib/deploy-files";
@@ -170,7 +171,7 @@ function Dashboard() {
           const cur = advance(prev[key] ?? seedCandles(s), s);
           next[key] = cur;
           const rr = tpMultipleFor(timeframeSeconds(tf), trading.tpFast, trading.tpSlow);
-          const opts = { ...trading, spread: 0 };
+          const opts = { ...trading, spread: 0, ...symbolPads(s, trading.buffersOn, trading.buffers) };
           for (const f of rejectionsLatest(cur, rr, settings.atrPeriod, opts))
             failed.push({ ...f, id: `${key}|${f.leginTime}|rej`, symbol: s, tf, time: Date.now() });
           const r = scanLatest(cur, rr, settings.atrPeriod, opts);
@@ -231,6 +232,7 @@ function Dashboard() {
           <TabsTrigger value="scanner">Scanner</TabsTrigger>
           <TabsTrigger value="signals">Signals & Orders</TabsTrigger>
           <TabsTrigger value="positions">Positions & PnL</TabsTrigger>
+          <TabsTrigger value="ledger">Trade Ledger</TabsTrigger>
           <TabsTrigger value="detected">Detected Trades</TabsTrigger>
           <TabsTrigger value="rules">Rules</TabsTrigger>
           <TabsTrigger value="setup">Symbols & Timeframes</TabsTrigger>
@@ -271,10 +273,12 @@ function Dashboard() {
 
         <TabsContent value="signals" className="mt-4"><SignalTable signals={signals} /></TabsContent>
 
-        <TabsContent value="detected" className="mt-4"><RejectionTable rejections={rejections} /></TabsContent>
+        <TabsContent value="ledger" className="mt-4"><TradeLedger connection={settings.mock ? null : activeConnection} fallback={settings.mock ? signals : []} /></TabsContent>
+
+        <TabsContent value="detected" className="mt-4"><DetectedHistory connection={settings.mock ? null : activeConnection} fallback={settings.mock ? rejections : []} /></TabsContent>
 
         <TabsContent value="rules" className="mt-4">
-          <RulesTab atrPeriod={settings.atrPeriod} trading={trading} onTrading={async (t) => {
+          <RulesTab atrPeriod={settings.atrPeriod} symbols={displaySymbols} trading={trading} onTrading={async (t) => {
             if (!settings.mock && activeConnection) {
               try { await saveTrading(activeConnection.url, activeConnection.key, t); toast.success("Trade rules saved to VPS — applied to the next setup."); }
               catch (e) { toast.error(e instanceof Error ? e.message : "Could not save trade rules."); return; }
@@ -361,7 +365,7 @@ function Dashboard() {
             <ul className="grid gap-1 text-muted-foreground md:grid-cols-2">
               <li>• Legin: TR &gt; ATR(14), body ≥ 60% (80:20 perfect, 70:30 average, 60:40 normal)</li>
               <li>• Boring (1–3): every candle TR &lt; ATR, small body</li>
-              <li>• Legout (1–3 candles): every candle TR &gt; ATR, body ≥ 60%, gap ≤ 0.1%</li>
+              <li>• Legout (1–3 candles): every candle TR &gt; ATR, body ≥ 60%; 2nd/3rd open at or beyond the previous close and never touch the entry edge</li>
               <li>• Size (High−Low): Legin ≥ 2× Boring, Legout total ≥ 2× Legin</li>
               <li>• Volume: each Legout &gt; Legin &gt; Boring</li><li>• Failed setups are listed in Detected Trades with the reason</li>
               <li>• Buy: limit = boring high, SL = boring low · Sell: limit = boring low, SL = boring high</li>
@@ -474,34 +478,6 @@ function SignalTable({ signals }: { signals: DisplaySignal[] }) {
   );
 }
 
-function RejectionTable({ rejections }: { rejections: DisplayRejection[] }) {
-  return (
-    <div className="space-y-3">
-      <p className="text-sm text-muted-foreground">Setups where a Legin and Boring candle were found but a rule failed, so no order was placed.</p>
-      {!rejections.length ? <p className="rounded-md border border-dashed border-border p-6 text-center text-sm text-muted-foreground">No failed setups yet.</p> :
-      <div className="overflow-x-auto rounded-md border border-border">
-        <table className="w-full font-mono text-xs">
-          <thead className="bg-card text-muted-foreground"><tr>{["TIME", "SYMBOL", "TF", "BORING", "LEGOUT", "LEGIN TR", "LEGIN ATR", "STATUS", "WHY IT FAILED"].map((h) => <th key={h} className="px-3 py-2 text-left">{h}</th>)}</tr></thead>
-          <tbody>
-            {rejections.map((r) => { const d = digits(r.symbol); return (
-              <tr key={r.id} className="border-t border-border">
-                <td className="whitespace-nowrap px-3 py-2">{formatSignalTime(r.time)}</td>
-                <td className="px-3 py-2 font-semibold">{r.symbol}</td>
-                <td className="px-3 py-2">{r.tf}</td>
-                <td className="px-3 py-2">{r.boringCount}</td>
-                <td className="px-3 py-2">{r.legoutCount}</td>
-                <td className="px-3 py-2">{r.trLegin?.toFixed(d) ?? "—"}</td>
-                <td className="px-3 py-2">{r.atrLegin?.toFixed(d) ?? "—"}</td>
-                <td className="px-3 py-2"><Badge variant="destructive">FAILED</Badge></td>
-                <td className="min-w-64 px-3 py-2 text-bear">{r.reason}</td>
-              </tr>); })}
-          </tbody>
-        </table>
-      </div>}
-    </div>
-  );
-}
-
 function DeployTab({ files }: { files: Record<string, string> }) {
   const names = Object.keys(files);
   const [sel, setSel] = useState<string>(names[0] ?? "");
@@ -524,22 +500,32 @@ function DeployTab({ files }: { files: Record<string, string> }) {
   );
 }
 
-function RulesTab({ atrPeriod, trading, onAtr, onTrading }: { atrPeriod: number; trading: TradingSettings; onAtr: (n: number) => void; onTrading: (t: TradingSettings) => Promise<void> | void }) {
+function RulesTab({ atrPeriod, symbols, trading, onAtr, onTrading }: { atrPeriod: number; symbols: string[]; trading: TradingSettings; onAtr: (n: number) => void; onTrading: (t: TradingSettings) => Promise<void> | void }) {
   const [draft, setDraft] = useState<TradingSettings>(trading);
   const [saving, setSaving] = useState(false);
   useEffect(() => setDraft(trading), [trading]);
   const set = <K extends keyof TradingSettings>(k: K, v: TradingSettings[K]) => setDraft((d) => ({ ...d, [k]: v }));
-  const pad = [draft.slSpread && "live spread", draft.slBufferOn && `${draft.slBufferPct}% of the border price`].filter(Boolean).join(" + ");
+  const pad = [draft.slSpread && "live spread", draft.slBufferOn && `${draft.slBufferPct}% of the border price`, draft.buffersOn && "that ticker's stop buffer"].filter(Boolean).join(" + ");
+  const entryPad = [draft.entrySpread && "live spread", draft.buffersOn && "that ticker's entry buffer"].filter(Boolean).join(" + ");
+  const bufferSymbols = [...new Set([...symbols, ...Object.keys(draft.buffers)])];
+  const setBuffer = (sym: string, k: "entry" | "sl", n: number) => setDraft((d) => ({ ...d, buffers: { ...d.buffers, [sym]: { entry: d.buffers[sym]?.entry ?? 0, sl: d.buffers[sym]?.sl ?? 0, [k]: n } } }));
+  const Tick = ({ id, label, hint, checked, onChange }: { id: string; label: string; hint: string; checked: boolean; onChange: (v: boolean) => void }) => (
+    <div className="flex items-start gap-2"><Checkbox id={id} className="mt-0.5" checked={checked} onCheckedChange={(v) => onChange(v === true)} /><div><Label htmlFor={id}>{label}</Label><p className="text-xs text-muted-foreground">{hint}</p></div></div>
+  );
   const rules = [
     ["Pre-legin", "The candle right before the leg-in must have the same colour as the leg-in (green before a green leg-in, red before a red one), otherwise the setup is rejected."],
     ["Leg-in", `True Range > ATR(${atrPeriod}); body ≥ 60% of range (80:20 perfect, 70:30 average, 60:40 normal).`],
     ["Boring base", `1 to 3 consecutive small-body candles (body < 50%); every one must have True Range < ATR(${atrPeriod}), otherwise the setup is rejected.`],
-    ["Leg-out", `1 to 3 candles right after the base, same direction, each opening within 0.1% of the previous close; every one must have True Range > ATR(${atrPeriod}) and body ≥ 60%, and none may touch the base's far edge (low for buys, high for sells), otherwise the setup is rejected.`],
+    ["Leg-out", `1 to 3 candles right after the base, same direction; every one must have True Range > ATR(${atrPeriod}) and body ≥ 60%, and none may touch the base's far edge (low for buys, high for sells), otherwise the setup is rejected.`],
+    ["Leg-out momentum", draft.legoutRule ? "ON — the 2nd and 3rd leg-out must open at or above the previous leg-out's close for buys (at or below for sells), and their wick must not touch the boring high for buys (boring low for sells)." : "OFF — the 2nd and 3rd leg-out only need the same colour as the 1st."],
+    ["Fresh zone", draft.freshZone ? `ON — if any of the ${FRESH_LOOKBACK} candles before the leg-in already traded inside the base zone, the zone counts as used ("chal chuka hai") and the setup is rejected.` : "OFF — zones are traded even if price was at that level shortly before."],
     ["Size (wick to wick)", `Candle size = High − Low. Leg-in ≥ ${draft.leginSize}× each boring candle; leg-out size (1st candle, or 1st+2nd, or 1st+2nd+3rd, whichever comes first) ≥ ${draft.legoutSize}× leg-in.`],
     ["Volume", `Leg-in volume > every boring candle; leg-out volume ${VOLUME_LABEL[draft.legoutVolume]}.`],
     ["Zone", "Zone high = highest high of the boring candles; zone low = lowest low."],
-    ["Bullish (RBR / DBR)", `Buy Limit at zone high; Stop Loss at zone low${pad ? ` minus ${pad}` : ""}.`],
-    ["Bearish (RBD / DBD)", `Sell Limit at zone low; Stop Loss at zone high${pad ? ` plus ${pad}` : ""}.`],
+    ["Bullish (RBR / DBR)", `Buy Limit at zone high${entryPad ? ` plus ${entryPad}` : ""}; Stop Loss at zone low${pad ? ` minus ${pad}` : ""}.`],
+    ["Bearish (RBD / DBD)", `Sell Limit at zone low${entryPad ? ` minus ${entryPad}` : ""}; Stop Loss at zone high${pad ? ` plus ${pad}` : ""}.`],
+    ["Broker minimum stop", draft.autoPadSl ? "ON — if the stop is closer to the entry than the broker allows, it is moved out to exactly the broker minimum and the target keeps the same multiple of the new risk. The entry is not moved." : "OFF — an order whose stop is closer than the broker allows is not sent and is shown as rejected."],
+    ["Order expiry", draft.ttlOn ? `ON — a limit order still unfilled after ${draft.ttlCandles} candles of its timeframe is cancelled${draft.ttlRunaway ? "; it is also cancelled once price has run 1.5× risk away from the closest it came to the entry" : ""}.` : "OFF — limit orders stay open until filled or cancelled by hand."],
     ["Target", `Risk = |entry − stop loss| (includes any buffer). Take profit = entry ± ${draft.tpFast}× risk under 5 minutes, ${draft.tpSlow}× risk on 5 minutes and up.`],
   ];
   const Presets = ({ label, id, values, value, onPick, min, max, step, suffix }: { label: string; id: string; values: number[]; value: number; onPick: (n: number) => void; min: number; max: number; step: number; suffix: string }) => (
@@ -552,7 +538,7 @@ function RulesTab({ atrPeriod, trading, onAtr, onTrading }: { atrPeriod: number;
     </div>
   );
   return (
-    <div className="grid gap-6 md:grid-cols-[320px_1fr]">
+    <div className="grid gap-6 md:grid-cols-[380px_1fr]">
       <div className="space-y-4">
         <div className="space-y-3 rounded-md border border-border bg-card p-4">
           <h3 className="text-sm font-semibold">ATR period</h3>
@@ -569,13 +555,46 @@ function RulesTab({ atrPeriod, trading, onAtr, onTrading }: { atrPeriod: number;
           <Presets label="Take profit under 5 min (× risk)" id="tp-fast" values={[1.5, 2, 3]} value={draft.tpFast} onPick={(n) => set("tpFast", n)} min={0.1} max={20} step={0.1} suffix="R" />
           <Presets label="Take profit 5 min and up (× risk)" id="tp-slow" values={[2, 3, 4]} value={draft.tpSlow} onPick={(n) => set("tpSlow", n)} min={0.1} max={20} step={0.1} suffix="R" />
           <div className="space-y-2">
+            <p className="text-sm font-medium">Entry price</p>
+            <Tick id="entry-spread" label="Add live spread to limit entry" hint="Buy limit = zone high + spread; sell limit = zone low − spread. Off: entry sits exactly on the zone edge." checked={draft.entrySpread} onChange={(v) => set("entrySpread", v)} />
+          </div>
+          <div className="space-y-2">
             <p className="text-sm font-medium">Stop loss padding</p>
             <div className="flex items-center gap-2"><Checkbox id="sl-spread" checked={draft.slSpread} onCheckedChange={(v) => set("slSpread", v === true)} /><Label htmlFor="sl-spread">Add live spread to stop loss</Label></div>
             <div className="flex flex-wrap items-center gap-2">
               <Checkbox id="sl-buffer" checked={draft.slBufferOn} onCheckedChange={(v) => set("slBufferOn", v === true)} /><Label htmlFor="sl-buffer">Add custom buffer</Label>
               <Input aria-label="Buffer percent of price" type="number" min={0} max={5} step={0.01} value={draft.slBufferPct} disabled={!draft.slBufferOn} onChange={(e) => { const n = Number(e.target.value); if (Number.isFinite(n)) set("slBufferPct", n); }} className="w-20 font-mono" /><span className="text-xs text-muted-foreground">% of price</span>
             </div>
-            <p className="text-xs text-muted-foreground">Both off: stop loss sits exactly on the zone edge.</p>
+            <p className="text-xs text-muted-foreground">All off: stop loss sits exactly on the zone edge.</p>
+            <Tick id="auto-pad" label="Widen stop to the broker minimum" hint="Only when the zone is tighter than the broker allows. Off: such orders are rejected instead." checked={draft.autoPadSl} onChange={(v) => set("autoPadSl", v)} />
+          </div>
+          <div className="space-y-2">
+            <p className="text-sm font-medium">Per-ticker buffers</p>
+            <Tick id="buffers-on" label="Use per-ticker entry and stop buffers" hint="Each ticker in its own unit. Entry buffer moves the limit toward the market; SL buffer moves the stop further away. 0 = no buffer." checked={draft.buffersOn} onChange={(v) => set("buffersOn", v)} />
+            {!bufferSymbols.length && <p className="text-xs text-muted-foreground">Connect the VPS or pick tickers to set their buffers.</p>}
+            {bufferSymbols.map((sym) => { const u = bufferUnit(sym); return (
+              <div key={sym} className="rounded border border-border p-2">
+                <p className="mb-1 font-mono text-xs font-semibold">{sym} <span className="font-normal text-muted-foreground">· unit: {u.unit}{u.unit === "pips" ? ` (1 pip = ${u.size})` : u.unit === "points" ? " (1 point = 1.0 in price)" : ` (price in ${u.unit}, e.g. 0.50)`}</span></p>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  {(["entry", "sl"] as const).map((k) => <label key={k} className="flex items-center gap-1.5 text-xs">{k === "entry" ? "Entry" : "SL"}
+                    <Input aria-label={`${sym} ${k === "entry" ? "entry" : "stop loss"} buffer in ${u.unit}`} type="number" min={0} step="any" disabled={!draft.buffersOn} value={draft.buffers[sym]?.[k] ?? 0} onChange={(e) => { const n = Number(e.target.value); if (Number.isFinite(n) && n >= 0) setBuffer(sym, k, n); }} className="h-8 w-20 font-mono" />
+                    <span className="font-mono text-muted-foreground">{u.unit}</span></label>)}
+                </div>
+              </div>); })}
+          </div>
+          <div className="space-y-2">
+            <p className="text-sm font-medium">Filters</p>
+            <Tick id="fresh-zone" label={'Fresh zone filter ("chal chuka hai")'} hint={`Reject a zone if price already traded inside it during the ${FRESH_LOOKBACK} candles before the leg-in.`} checked={draft.freshZone} onChange={(v) => set("freshZone", v)} />
+            <Tick id="legout-rule" label="Leg-out momentum rule" hint="2nd/3rd leg-out must open at or beyond the previous close and must not touch the boring high (buy) or low (sell)." checked={draft.legoutRule} onChange={(v) => set("legoutRule", v)} />
+          </div>
+          <div className="space-y-2">
+            <p className="text-sm font-medium">Order expiry</p>
+            <Tick id="ttl-on" label="Cancel unfilled limit orders" hint="After the chosen number of candles of the order's timeframe." checked={draft.ttlOn} onChange={(v) => set("ttlOn", v)} />
+            <div className="flex flex-wrap items-center gap-2 pl-6">
+              {[5, 6, 8].map((n) => <Button key={n} size="sm" disabled={!draft.ttlOn} variant={draft.ttlCandles === n ? "default" : "outline"} onClick={() => set("ttlCandles", n)}>{n}</Button>)}
+              <Input aria-label="Candles before an unfilled order is cancelled" type="number" min={1} max={50} step={1} disabled={!draft.ttlOn} value={draft.ttlCandles} onChange={(e) => { const n = Math.round(Number(e.target.value)); if (n >= 1 && n <= 50) set("ttlCandles", n); }} className="h-8 w-16 font-mono" /><span className="text-xs text-muted-foreground">candles</span>
+            </div>
+            <div className={draft.ttlOn ? "pl-6" : "pl-6 opacity-50"}><Tick id="ttl-runaway" label="Also cancel when price runs 1.5R away" hint="Measured from the closest price came to the entry since the order was placed." checked={draft.ttlRunaway} onChange={(v) => draft.ttlOn && set("ttlRunaway", v)} /></div>
           </div>
           <Presets label="Leg-in size (× boring)" id="legin-size" values={[1.5, 2]} value={draft.leginSize} onPick={(n) => set("leginSize", n)} min={1} max={10} step={0.1} suffix="×" />
           <Presets label="Leg-out size (× leg-in)" id="legout-size" values={[1.5, 2]} value={draft.legoutSize} onPick={(n) => set("legoutSize", n)} min={1} max={10} step={0.1} suffix="×" />

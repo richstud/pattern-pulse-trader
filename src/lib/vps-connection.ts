@@ -31,7 +31,7 @@ export function signalExpired(time: number, now = Date.now()): boolean {
 }
 
 /** Broker answers that end a signal's life on the scanner grid (the Signals table keeps the row). */
-export const BROKER_FINAL_STATUSES = new Set(["ACCEPTED", "REJECTED", "CANCELLED", "FILLED", "PARTIALLY_FILLED", "EXPIRED"]);
+export const BROKER_FINAL_STATUSES = new Set(["ACCEPTED", "REJECTED", "CANCELLED", "FILLED", "PARTIALLY_FILLED", "EXPIRED", "CLOSED"]);
 
 export function scannerState(healthy: boolean, running: boolean, pattern?: string, signalTime?: number, now = Date.now(), status?: string): string {
   if (!healthy) return "OFFLINE";
