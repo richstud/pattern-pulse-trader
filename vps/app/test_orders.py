@@ -226,3 +226,34 @@ class OrderLifecycleTest(unittest.TestCase):
         self.assertEqual(exit_reason("SELL", 43.90, 43.90, 43.60), "SL hit")
         self.assertEqual(exit_reason("SELL", 43.60, 43.90, 43.60), "TP hit")
         self.assertEqual(exit_reason("BUY", 43.63, 43.60, 43.66), "Closed manually")
+
+    def test_fallback_min_stop_only_applies_when_sl_is_missing(self):
+        from .orders import fallback_min_stop
+        # Existing SL is never touched, even if tighter than broker minimum
+        self.assertEqual(fallback_min_stop(SIGNAL, dict(INFO, slDistance=5)), (SIGNAL, None))
+        # Missing SL gets broker minimum distance (5 points = 0.05) and keeps existing valid TP
+        s, note = fallback_min_stop({"side": "BUY", "limit": 43.62, "sl": None, "tp": 43.75}, dict(INFO, slDistance=5))
+        self.assertEqual((s["limit"], s["sl"], s["tp"]), (43.62, 43.57, 43.75))
+        self.assertIn("No stop loss set", note)
+        # Missing SL and missing TP computes TP from default R:R
+        s2, _ = fallback_min_stop({"side": "SELL", "limit": 43.80, "sl": 0, "tp": None}, dict(INFO, slDistance=5), default_rr=2.0)
+        self.assertEqual((s2["limit"], s2["sl"], s2["tp"]), (43.80, 43.85, 43.70))
+
+    def test_position_fallback_sl_prefers_valid_intended_sl_else_broker_min(self):
+        from .orders import position_fallback_sl
+        sl, note = position_fallback_sl("SELL", 41.398, 41.42, dict(INFO, digits=3, slDistance=10), {"bid": 41.380, "ask": 41.385, "time": 100}, 100)
+        self.assertEqual(sl, 41.42)
+        self.assertIn("restored intended", note)
+        # If no intended SL (or already breached), falls back to broker minimum distance from entry/market
+        sl2, note2 = position_fallback_sl("SELL", 41.398, None, dict(INFO, digits=3, slDistance=10), {"bid": 41.380, "ask": 41.385, "time": 100}, 100)
+        self.assertEqual(sl2, 41.408)
+        self.assertIn("broker minimum", note2)
+
+    def test_fill_details_reads_order_and_position_when_deal_is_absent(self):
+        from .orders import fill_details
+        event = ProtoOAExecutionEvent(ctidTraderAccountId=1, executionType=ProtoOAExecutionType.Value("ORDER_FILLED"))
+        event.order.orderId = 123
+        event.order.positionId = 77
+        event.order.executionPrice = 43.62
+        event.order.utcLastUpdateTimestamp = 1700000000000
+        self.assertEqual(fill_details(event), {"position_id": "77", "price": 43.62, "ts": 1700000000000})

@@ -29,6 +29,75 @@ def min_distance(info, field, reference):
     return value * Decimal(1).scaleb(-int(info["digits"])) if mode == 1 else Decimal(str(reference)) * value / 100
 
 
+def fallback_min_stop(signal, info, default_rr=2.0):
+    """Only when no stop loss is set: apply cTrader's minimum stop-loss distance so no order goes out unprotected.
+    Leaves any provided stop loss untouched. Returns (signal, note or None)."""
+    raw_sl = signal.get("sl")
+    if raw_sl is not None and raw_sl != "":
+        try:
+            if Decimal(str(raw_sl)).is_finite() and Decimal(str(raw_sl)) > 0:
+                return signal, None
+        except Exception:
+            pass
+    if signal.get("side") not in ("BUY", "SELL"):
+        return signal, None
+    raw_limit = signal.get("limit")
+    if raw_limit is None or raw_limit == "":
+        return signal, None
+    unit = Decimal(1).scaleb(-int(info["digits"]))
+    entry = Decimal(str(raw_limit)).quantize(unit, rounding=ROUND_HALF_UP)
+    if not entry.is_finite() or entry <= 0:
+        return signal, None
+    need = max(min_distance(info, "slDistance", entry).quantize(unit, rounding=ROUND_CEILING), unit)
+    buy = signal["side"] == "BUY"
+    new_sl = entry - need if buy else entry + need
+    if new_sl <= 0:
+        return signal, None
+    raw_tp = signal.get("tp")
+    new_tp = None
+    if raw_tp is not None and raw_tp != "":
+        try:
+            tp_dec = Decimal(str(raw_tp)).quantize(unit, rounding=ROUND_HALF_UP)
+            if tp_dec.is_finite() and ((buy and tp_dec > entry) or (not buy and tp_dec < entry)):
+                new_tp = tp_dec
+        except Exception:
+            pass
+    if new_tp is None:
+        rr = Decimal(str(default_rr if default_rr and default_rr > 0 else 2.0))
+        new_tp = (entry + rr * need if buy else entry - rr * need).quantize(unit, rounding=ROUND_HALF_UP)
+    note = f"No stop loss set; applied broker minimum stop loss {new_sl} (distance {need})"
+    return dict(signal, sl=float(new_sl), tp=float(new_tp)), note
+
+
+def position_fallback_sl(side, entry, intended_sl, info, quote=None, now=None):
+    """For an open bot position that arrived in cTrader with no stop loss: use its saved intended SL when still valid
+    for the current market, otherwise apply cTrader's minimum stop-loss distance. Returns (sl_price, note) or (None, None)."""
+    if side not in ("BUY", "SELL") or entry is None or not info:
+        return None, None
+    unit = Decimal(1).scaleb(-int(info["digits"]))
+    entry_d = Decimal(str(entry)).quantize(unit, rounding=ROUND_HALF_UP)
+    if not entry_d.is_finite() or entry_d <= 0:
+        return None, None
+    buy = side == "BUY"
+    market = None
+    if quote and now is not None and 0 <= now - quote.get("time", -1e18) <= 30:
+        px = quote.get("bid") if buy else quote.get("ask")
+        if px is not None and px > 0:
+            market = Decimal(str(px)).quantize(unit, rounding=ROUND_HALF_UP)
+    if intended_sl is not None and intended_sl > 0:
+        sl_d = Decimal(str(intended_sl)).quantize(unit, rounding=ROUND_HALF_UP)
+        ref_ok = (sl_d < entry_d if buy else sl_d > entry_d) and abs(entry_d - sl_d) >= min_distance(info, "slDistance", entry_d)
+        mkt_ok = market is None or ((sl_d < market if buy else sl_d > market) and abs(market - sl_d) >= min_distance(info, "slDistance", market))
+        if ref_ok and mkt_ok:
+            return float(sl_d), f"Missing SL on open position; restored intended stop loss {sl_d}"
+    anchor = (min(entry_d, market) if buy else max(entry_d, market)) if market is not None else entry_d
+    need = max(min_distance(info, "slDistance", anchor).quantize(unit, rounding=ROUND_CEILING), unit)
+    new_sl = anchor - need if buy else anchor + need
+    if new_sl <= 0:
+        return None, None
+    return float(new_sl), f"Missing SL on open position; applied broker minimum stop loss {new_sl}"
+
+
 def widen_stop(signal, info):
     """Only when the user enabled it: a stop closer than the broker minimum is moved out to exactly that minimum and
     the target keeps the same multiple of the new risk. The entry is never moved. Returns (signal, note or None)."""
@@ -61,14 +130,21 @@ def expiry_reason(side, risk, age_secs, tf_secs, closest, quote, now, candles=No
 
 
 def fill_details(event):
-    """Position, price and time of an entry fill from a broker execution event."""
-    if not event.HasField("deal"):
+    """Position, price and time of an entry fill from a broker execution event (deal, order, or position fields)."""
+    d = event.deal if event.HasField("deal") else None
+    o = event.order if event.HasField("order") else None
+    p = event.position if event.HasField("position") else None
+    pid = (d.positionId if d and d.positionId else 0) or (p.positionId if p and p.positionId else 0) or (o.positionId if o and o.positionId else 0)
+    price = (d.executionPrice if d and d.HasField("executionPrice") else
+             o.executionPrice if o and o.HasField("executionPrice") else
+             p.price if p and p.HasField("price") else None)
+    ts = ((d.executionTimestamp if d and d.executionTimestamp else 0) or
+          (p.tradeData.openTimestamp if p and p.tradeData.openTimestamp else 0) or
+          (o.utcLastUpdateTimestamp if o and o.utcLastUpdateTimestamp else 0) or
+          (p.utcLastUpdateTimestamp if p and p.utcLastUpdateTimestamp else 0) or None)
+    if not pid and price is None and ts is None:
         return None
-    d = event.deal
-    pid = d.positionId or (event.position.positionId if event.HasField("position") else 0)
-    return {"position_id": str(pid) if pid else None,
-            "price": d.executionPrice if d.HasField("executionPrice") else None,
-            "ts": d.executionTimestamp or None}
+    return {"position_id": str(pid) if pid else None, "price": price, "ts": ts}
 
 
 def close_details(deal):

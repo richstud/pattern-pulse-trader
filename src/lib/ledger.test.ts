@@ -29,4 +29,14 @@ describe("trade ledger", () => {
     expect(lines[1]).toContain('TP hit'); expect(lines[1]).toContain('"a, b"');
     expect(toCsv(["x"], [["=1+1"]])).toBe("x\r\n'=1+1");
   });
+  it("keeps partial exits Open until final close and syncs lagged fills as Open", () => {
+    const partial: DisplaySignal = { ...base, id: "7", status: "PARTIALLY_FILLED", filledAt: base.time, exitAt: base.time + 1000, exitReason: "Closed manually", pnl: 15 };
+    const laggedFill: DisplaySignal = { ...base, id: "8", status: "ACCEPTED", filledAt: base.time, fillPrice: 105 };
+    const finalClose: DisplaySignal = { ...partial, id: "9", status: "CLOSED", exitReason: "TP hit", pnl: 40 };
+    expect(tradeResult(partial)).toBe("Open (partial exit)");
+    expect(tradeResult(laggedFill)).toBe("Open");
+    expect(tradeResult(finalClose)).toBe("TP hit");
+    expect(ledgerSummary([partial, laggedFill, finalClose])).toMatchObject({ total: 3, closed: 1, open: 2, waiting: 0, wins: 1, losses: 0, net: 40, tp: 1, sl: 0 });
+    expect(ledgerCsv([partial])).toContain("Open (partial exit)");
+  });
 });

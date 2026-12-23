@@ -8,13 +8,14 @@ from ctrader_open_api.messages.OpenApiMessages_pb2 import (
     ProtoOAApplicationAuthReq, ProtoOAAccountAuthReq, ProtoOASymbolsListReq,
     ProtoOASymbolByIdReq, ProtoOAGetTrendbarsReq, ProtoOANewOrderReq, ProtoOAErrorRes,
     ProtoOAGetAccountListByAccessTokenReq, ProtoOASubscribeSpotsReq, ProtoOASpotEvent,
-    ProtoOAOrderErrorEvent, ProtoOAExecutionEvent, ProtoOAReconcileReq, ProtoOACancelOrderReq, ProtoOADealListReq)
+    ProtoOAOrderErrorEvent, ProtoOAExecutionEvent, ProtoOAReconcileReq, ProtoOACancelOrderReq,
+    ProtoOADealListReq, ProtoOAAmendPositionSLTPReq)
 from ctrader_open_api.messages.OpenApiModelMessages_pb2 import (
     ProtoOATrendbarPeriod, ProtoOAOrderType, ProtoOATradeSide, ProtoOAPositionStatus)
 from . import db
 from .patterns import evaluate, MAX_BORING, MAX_LEGOUT
-from .orders import (order_volume, order_prices, order_outcome, widen_stop, expiry_reason, fill_details,
-                     close_details, exit_reason)
+from .orders import (order_volume, order_prices, order_outcome, widen_stop, fallback_min_stop, position_fallback_sl,
+                     expiry_reason, fill_details, close_details, exit_reason)
 from .positions import floating_pnl, position_rows, bar_start, bar_end
 
 os.makedirs("logs", exist_ok=True)
@@ -74,6 +75,7 @@ ttl_closest = {}     # order id -> price nearest the entry since tracking began 
 cancel_sent = {}     # order id -> time of the last cancel request
 cancel_notes = {}    # order id -> reason shown once the broker confirms the cancel
 cancel_failed = set()  # order ids the broker refused to cancel; never asked again
+sl_amend_sent = {}   # position id -> time of last automatic missing-SL repair request
 MAX_TICK_BARS = 200
 
 client = Client(HOST, EndPoints.PROTOBUF_PORT, TcpProtocol)
@@ -552,7 +554,7 @@ def check_ttl():
 
 def backfill_closes():
     """Exits that happened while the engine was offline: read the broker's deal history for filled scanner trades
-    whose position is no longer open."""
+    whose position is no longer open, and repair trades missing their position link via broker order ID."""
     if not ready or not reconciled:
         return
     try:
@@ -560,19 +562,40 @@ def backfill_closes():
             rows = c.execute("""select position_id, extract(epoch from coalesce(filled_at, created_at)) * 1000 from signals
                 where status in ('filled','partially_filled') and position_id is not null
                 and created_at > now() - interval '30 days'""").fetchall()
+            unlinked = c.execute("""select id, order_id, extract(epoch from created_at) * 1000 from signals
+                where status in ('accepted','filled','partially_filled') and order_id is not null and position_id is null
+                and created_at > now() - interval '30 days'""").fetchall()
     except Exception as e:
         log.warning("exit backfill failed: %s", e)
         return
     missing = {pid: ts for pid, ts in rows if pid not in open_positions}
-    if not missing:
+    by_order = {str(oid): (sid, ts) for sid, oid, ts in unlinked}
+    if not missing and not by_order:
         return
     now = int(time.time() * 1000)
-    start = max(int(min(missing.values())) - 60000, now - 7 * 86400 * 1000 + 60000)  # broker allows one week per request
+    earliest = min([*missing.values(), *(ts for _, ts in by_order.values())])
+    start = max(int(earliest) - 60000, now - 7 * 86400 * 1000 + 60000)  # broker allows one week per request
     def got(m):
         try:
             res = check(m)
         except RuntimeError as e:
             log.warning("deal history failed: %s", e); return
+        for deal in res.deal:
+            oid = str(deal.orderId) if deal.orderId else None
+            if oid and oid in by_order and deal.positionId:
+                sig_id, _ = by_order.pop(oid)
+                pid = str(deal.positionId)
+                price = deal.executionPrice if deal.HasField("executionPrice") else None
+                ts = deal.executionTimestamp or None
+                with db.conn() as c:
+                    c.execute("""update signals set position_id=coalesce(%s, position_id),
+                        fill_price=coalesce(%s, fill_price),
+                        filled_at=coalesce(to_timestamp(%s::double precision / 1000), filled_at),
+                        status=case when status='accepted' then 'filled' else status end where id=%s""",
+                        (pid, price, ts, sig_id))
+                log.info("backfilled fill link signal=%s order=%s position=%s", sig_id, oid, pid)
+                if pid not in open_positions:
+                    missing[pid] = ts or now
         for deal in res.deal:
             if str(deal.positionId) in missing:
                 record_close(close_details(deal))
@@ -591,7 +614,10 @@ def place(sig_id, sym, s):
     try:
         info = symbols[sym]
         vol = order_volume(CFG["volume_lots"], info)
-        if CFG.get("sl_auto_pad_min", True):
+        s, fallback = fallback_min_stop(s, info, float(CFG.get("reward_risk", 2)))
+        if fallback:
+            widened = fallback
+        elif CFG.get("sl_auto_pad_min", True):
             s, widened = widen_stop(s, info)
         entry, sl, tp = order_prices(s, info, quotes.get(sym), time.time())
         req = ProtoOANewOrderReq(ctidTraderAccountId=ACC, symbolId=info["id"],
@@ -636,7 +662,74 @@ def reconcile():
         reconciled = True
         open_positions.clear()
         open_positions.update(position_rows(res.position, all_names, symbols))
+        sync_open_positions()
     send(ProtoOAReconcileReq(ctidTraderAccountId=ACC)).addCallbacks(got, lambda f: None)
+
+def sync_open_positions():
+    """Link open LBL broker positions back to scanner signals and attach a fallback SL only when a position has none."""
+    now = time.time()
+    live_ids = set(open_positions.keys())
+    for pid in [k for k in sl_amend_sent if k not in live_ids]:
+        del sl_amend_sent[pid]
+    for pid, p in list(open_positions.items()):
+        if p.get("sl") is not None:
+            sl_amend_sent.pop(pid, None)
+        if p.get("label") != "LBL":
+            continue
+        sig_id, intended_sl = None, None
+        try:
+            with db.conn() as c:
+                row = c.execute("select id, status, sl from signals where position_id=%s", (pid,)).fetchone()
+                if row:
+                    sig_id, status, intended_sl = row
+                    if status == "accepted":
+                        c.execute("""update signals set status='filled',
+                            fill_price=coalesce(fill_price, %s), filled_at=coalesce(filled_at, %s) where id=%s""",
+                            (p["entry"], p["opened_at"], sig_id))
+                        log.info("synced open position %s to signal %s (filled)", pid, sig_id)
+                else:
+                    candidates = c.execute("""select id, status, limit_price, sl, tp from signals
+                        where position_id is null and status in ('accepted','filled','partially_filled')
+                        and symbol=%s and side=%s and code=%s and created_at > now() - interval '30 days'
+                        order by created_at desc limit 10""", (p["symbol"], p["side"], p["comment"] or "")).fetchall()
+                    if candidates:
+                        def rank(r):
+                            _, _, lim, _, tp = r
+                            tp_diff = abs(tp - p["tp"]) if (tp is not None and p["tp"] is not None) else 1e9
+                            lim_diff = abs(lim - p["entry"]) if (lim is not None and p["entry"] is not None) else 1e9
+                            return (tp_diff, lim_diff)
+                        best = min(candidates, key=rank)
+                        sig_id, status, _, intended_sl, _ = best
+                        c.execute("""update signals set position_id=%s,
+                            fill_price=coalesce(fill_price, %s), filled_at=coalesce(filled_at, %s),
+                            status=case when status='accepted' then 'filled' else status end where id=%s""",
+                            (pid, p["entry"], p["opened_at"], sig_id))
+                        log.info("linked open position %s (%s %s) to signal %s", pid, p["symbol"], p["side"], sig_id)
+        except Exception as e:
+            log.warning("position sync failed for %s: %s", pid, e)
+            continue
+        if p.get("sl") is None and now - sl_amend_sent.get(pid, 0) > 60:
+            info = symbols.get(p["symbol"])
+            new_sl, reason = position_fallback_sl(p["side"], p["entry"], intended_sl, info, quotes.get(p["symbol"]), now)
+            if new_sl is None:
+                continue
+            sl_amend_sent[pid] = now
+            kwargs = {"ctidTraderAccountId": ACC, "positionId": int(pid), "stopLoss": new_sl}
+            if p.get("tp") is not None:
+                kwargs["takeProfit"] = p["tp"]
+            req = ProtoOAAmendPositionSLTPReq(**kwargs)
+            log.warning("ALERT position %s (%s) has no SL in cTrader; applying SL=%s (%s)", pid, p["symbol"], new_sl, reason)
+            if sig_id is not None:
+                try:
+                    with db.conn() as c:
+                        c.execute("update signals set note=case when note='' or note is null then %s else note || ' · ' || %s end where id=%s",
+                                  (reason, reason, sig_id))
+                except Exception as e:
+                    log.warning("failed to save missing-SL note for signal %s: %s", sig_id, e)
+            try:
+                send(req)
+            except Exception as e:
+                log.warning("failed to send missing-SL amend for position %s: %s", pid, e)
 
 def publish_positions():
     """Write open positions with PnL marked to the latest tick (bid for BUY, ask for SELL)."""

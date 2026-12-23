@@ -9,12 +9,21 @@ const IST = clock("Asia/Kolkata"), UTC = clock("UTC");
 export const istTime = (t?: number | null) => (t ? IST.format(t) : "");
 export const utcTime = (t?: number | null) => (t ? UTC.format(t) : "");
 
+/** Shared lifecycle state so the Result column, CSV export and summary counts never disagree. */
+export function tradeState(s: DisplaySignal): "closed" | "open" | "waiting" | "unfilled" | "other" {
+  if (s.status === "CLOSED") return "closed";
+  if (s.status === "FILLED" || s.status === "PARTIALLY_FILLED" || (s.status === "ACCEPTED" && Boolean(s.filledAt))) return "open";
+  if (s.status === "ACCEPTED" || s.status === "PLACED") return "waiting";
+  if (s.status === "CANCELLED" || s.status === "EXPIRED") return "unfilled";
+  return "other";
+}
+
 /** One plain word for where a trade stands: how it ended, or what it is waiting for. */
 export function tradeResult(s: DisplaySignal): string {
-  if (s.exitReason) return s.exitReason;
+  const state = tradeState(s);
+  if (state === "closed") return s.exitReason || "Closed";
+  if (state === "open") return s.status === "PARTIALLY_FILLED" && s.exitAt ? "Open (partial exit)" : "Open";
   switch (s.status) {
-    case "CLOSED": return "Closed";
-    case "FILLED": case "PARTIALLY_FILLED": return "Open";
     case "ACCEPTED": case "PLACED": return "Waiting for fill";
     case "CANCELLED": return s.note?.startsWith("Expired") ? "Expired (not filled)" : "Cancelled";
     case "EXPIRED": return "Expired (not filled)";
@@ -25,17 +34,21 @@ export function tradeResult(s: DisplaySignal): string {
   }
 }
 
-/** Totals over closed trades (those with a realised PnL). Win rate counts only wins and losses. */
+/** Totals over fully closed trades. Partial exits stay Open and do not count toward closed trades or win rate. */
 export function ledgerSummary(signals: DisplaySignal[]) {
   let net = 0, wins = 0, losses = 0, closed = 0, open = 0, waiting = 0, unfilled = 0, tp = 0, sl = 0;
   for (const s of signals) {
-    if (s.pnl !== null && s.pnl !== undefined && s.exitAt) {
-      closed += 1; net += s.pnl;
-      if (s.pnl > 0) wins += 1; else if (s.pnl < 0) losses += 1;
+    const state = tradeState(s);
+    if (state === "closed") {
+      closed += 1;
+      if (s.pnl !== null && s.pnl !== undefined) {
+        net += s.pnl;
+        if (s.pnl > 0) wins += 1; else if (s.pnl < 0) losses += 1;
+      }
       if (s.exitReason === "TP hit") tp += 1; else if (s.exitReason === "SL hit") sl += 1;
-    } else if (s.status === "FILLED" || s.status === "PARTIALLY_FILLED") open += 1;
-    else if (s.status === "ACCEPTED") waiting += 1;
-    else if (s.status === "CANCELLED" || s.status === "EXPIRED") unfilled += 1;
+    } else if (state === "open") open += 1;
+    else if (state === "waiting") waiting += 1;
+    else if (state === "unfilled") unfilled += 1;
   }
   return { total: signals.length, closed, wins, losses, winRate: wins + losses ? (wins / (wins + losses)) * 100 : null, net, open, waiting, unfilled, tp, sl };
 }

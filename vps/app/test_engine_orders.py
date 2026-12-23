@@ -47,11 +47,11 @@ class SubmissionFlowTest(unittest.TestCase):
         cls.temp.cleanup()
 
     def setUp(self):
-        self.row = {"status": "pending", "note": "", "order_id": None}
+        self.row = {"status": "pending", "note": "", "order_id": None, "position_id": None, "fill_price": None, "filled_at": None, "sl": 43.60, "tp": 43.66, "limit": 43.62}
         self.sent = []
         self.closed = []
         self.ttl_rows = []
-        for store in (engine_mod := self.engine).cancel_sent, engine_mod.cancel_notes, engine_mod.cancel_failed, engine_mod.ttl_closest, engine_mod.order_notes:
+        for store in (engine_mod := self.engine).cancel_sent, engine_mod.cancel_notes, engine_mod.cancel_failed, engine_mod.ttl_closest, engine_mod.order_notes, engine_mod.sl_amend_sent, engine_mod.open_positions:
             store.clear()
         self.deferred = Deferred()
         engine = self.engine
@@ -72,18 +72,51 @@ class SubmissionFlowTest(unittest.TestCase):
                         inner.rowcount = 1
                     else:
                         inner.rowcount = 0
+                elif sql.startswith("update signals set sl=%s, tp=%s"):
+                    self.row["sl"], self.row["tp"] = args[0], args[1]
+                elif sql.startswith("update signals set position_id=coalesce("):
+                    pid, price, ts = args[0], args[1], args[2]
+                    self.row["position_id"] = pid or self.row["position_id"]
+                    self.row["fill_price"] = price if self.row["fill_price"] is None else self.row["fill_price"]
+                    self.row["filled_at"] = ts if self.row["filled_at"] is None else self.row["filled_at"]
+                    if "status=case when status='accepted'" in sql and self.row["status"] == "accepted":
+                        self.row["status"] = "filled"
+                elif sql.startswith("update signals set position_id=%s"):
+                    pid, price, ts = args[0], args[1], args[2]
+                    self.row["position_id"] = pid
+                    self.row["fill_price"] = price if self.row["fill_price"] is None else self.row["fill_price"]
+                    self.row["filled_at"] = ts if self.row["filled_at"] is None else self.row["filled_at"]
+                    if self.row["status"] == "accepted":
+                        self.row["status"] = "filled"
+                elif sql.startswith("update signals set status='filled'"):
+                    self.row["status"] = "filled"
+                    self.row["fill_price"] = args[0] if self.row["fill_price"] is None else self.row["fill_price"]
+                    self.row["filled_at"] = args[1] if self.row["filled_at"] is None else self.row["filled_at"]
+                elif sql.startswith("update signals set note=case"):
+                    self.row["note"] = f"{self.row['note']} · {args[0]}" if self.row["note"] else args[0]
                 elif sql.startswith("update signals set note="):
                     self.row["note"] = args[0]
                 elif sql.startswith("update signals set exit_price="):
                     self.closed.append(args)
+                elif sql.startswith("select id, status, sl from signals where position_id="):
+                    inner.one = (3, self.row["status"], self.row["sl"]) if self.row["position_id"] == args[0] else False
+                elif sql.startswith("select id, status, limit_price, sl, tp from signals"):
+                    inner.rows = [(3, self.row["status"], self.row["limit"], self.row["sl"], self.row["tp"])] if self.row["position_id"] is None and self.row["status"] in ("accepted", "filled", "partially_filled") else []
                 elif sql.startswith("select id, side, sl, tp"):
-                    inner.one = (3, "BUY", 43.60, 43.66)
+                    inner.one = (3, "BUY", 43.60, 43.66) if (self.row["position_id"] is None or self.row["position_id"] == args[0]) else None
+                elif sql.startswith("select position_id, extract"):
+                    inner.rows = [(self.row["position_id"], 1000)] if self.row["position_id"] and self.row["status"] in ("filled", "partially_filled") else []
+                elif sql.startswith("select id, order_id, extract"):
+                    inner.rows = [(3, self.row["order_id"], 1000)] if self.row["order_id"] and self.row["position_id"] is None and self.row["status"] in ("accepted", "filled", "partially_filled") else []
                 return inner
             one = None
+            rows = None
             def fetchone(inner):
+                if inner.one is False:
+                    return None
                 return inner.one or ((3,) if self.row["order_id"] else None)
             def fetchall(inner):
-                return self.ttl_rows
+                return inner.rows if inner.rows is not None else self.ttl_rows
         @contextmanager
         def conn():
             yield Storage()
@@ -284,6 +317,87 @@ class SubmissionFlowTest(unittest.TestCase):
         self.assertEqual(self.row["status"], "filled")
         self.assertEqual(self.row["order_id"], "123")
         exit_process.assert_called_once_with(1)
+
+    def test_missing_sl_at_submission_uses_broker_min_even_with_auto_pad_off(self):
+        self.engine.symbols["LTCUSD"]["slDistance"] = 5
+        self.engine.CFG["sl_auto_pad_min"] = False
+        self.engine.place(3, "LTCUSD", {"side": "BUY", "limit": 43.62, "sl": None, "tp": 43.75, "code": "DBR"})
+        request, _ = self.sent[0]
+        self.assertEqual((request.limitPrice, request.stopLoss, request.takeProfit), (43.62, 43.57, 43.75))
+        self.assertEqual(self.row["sl"], 43.57)
+
+    def test_fill_without_deal_still_links_position_and_matches_later_exit(self):
+        self.submit()
+        fill = ProtoOAExecutionEvent(ctidTraderAccountId=1, executionType=ProtoOAExecutionType.Value("ORDER_FILLED"))
+        fill.order.orderId = 123
+        fill.order.clientOrderId = "LBL-3"
+        fill.order.positionId = 77
+        fill.order.executionPrice = 43.62
+        fill.order.utcLastUpdateTimestamp = 1500
+        self.engine.on_message(None, envelope(fill, clientMsgId="LBL-3"))
+        self.assertEqual(self.row["status"], "filled")
+        self.assertEqual(self.row["position_id"], "77")
+        self.assertEqual(self.row["fill_price"], 43.62)
+        # Later closing deal for position 77 matches the linked signal
+        close = ProtoOAExecutionEvent(ctidTraderAccountId=1, executionType=ProtoOAExecutionType.Value("ORDER_FILLED"))
+        for part in (close.order, close.position):
+            part.tradeData.symbolId, part.tradeData.volume, part.tradeData.tradeSide = 2, 10, 2
+        close.order.orderId, close.order.orderType, close.order.orderStatus = 555, 4, 2
+        close.position.positionId, close.position.positionStatus, close.position.swap = 77, 2, 0
+        d = close.deal
+        d.dealId, d.orderId, d.positionId, d.volume, d.filledVolume, d.symbolId = 9, 555, 77, 10, 10, 2
+        d.createTimestamp, d.executionTimestamp, d.tradeSide, d.dealStatus, d.executionPrice = 1000, 2000, 2, 2, 43.66
+        c = d.closePositionDetail
+        c.entryPrice, c.grossProfit, c.swap, c.commission, c.balance, c.moneyDigits = 43.62, 400, 0, -20, 100000, 2
+        self.engine.on_message(None, ProtoMessage(payloadType=close.payloadType, payload=close.SerializeToString()))
+        self.assertEqual(len(self.closed), 1)
+        self.assertEqual(self.closed[0][2], "TP hit")
+
+    def test_sync_open_positions_links_waiting_order_and_amends_sl_only_when_missing(self):
+        from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOAAmendPositionSLTPReq
+        self.row.update(status="accepted", order_id="123", position_id=None, sl=43.60, tp=43.66, limit=43.62)
+        self.engine.open_positions["77"] = {
+            "position_id": "77", "symbol": "LTCUSD", "side": "BUY", "entry": 43.62,
+            "sl": None, "tp": 43.66, "label": "LBL", "comment": "DBR", "opened_at": 1500,
+        }
+        self.engine.sync_open_positions()
+        self.assertEqual(self.row["status"], "filled")
+        self.assertEqual(self.row["position_id"], "77")
+        self.assertEqual(len(self.sent), 1)
+        req, _ = self.sent[0]
+        self.assertIsInstance(req, ProtoOAAmendPositionSLTPReq)
+        self.assertEqual((req.positionId, req.stopLoss, req.takeProfit), (77, 43.60, 43.66))
+        # Position that already has an SL is never amended
+        self.sent.clear()
+        self.engine.open_positions["77"]["sl"] = 43.58
+        self.engine.sync_open_positions()
+        self.assertEqual(self.sent, [])
+
+    def test_backfill_closes_repairs_missing_position_link_by_order_id_and_records_exit(self):
+        from ctrader_open_api.messages.OpenApiMessages_pb2 import ProtoOADealListRes
+        self.engine.ready = True
+        self.engine.reconciled = True
+        self.addCleanup(setattr, self.engine, "ready", False)
+        self.addCleanup(setattr, self.engine, "reconciled", False)
+        self.row.update(status="filled", order_id="123", position_id=None)
+        self.engine.backfill_closes()
+        self.assertEqual(len(self.sent), 1)
+        res = ProtoOADealListRes(ctidTraderAccountId=1, hasMore=False)
+        open_deal = res.deal.add()
+        open_deal.dealId, open_deal.orderId, open_deal.positionId = 8, 123, 77
+        open_deal.volume, open_deal.filledVolume, open_deal.symbolId = 10, 10, 2
+        open_deal.createTimestamp, open_deal.executionTimestamp, open_deal.tradeSide, open_deal.dealStatus, open_deal.executionPrice = 1000, 1500, 1, 2, 43.62
+        close_deal = res.deal.add()
+        close_deal.dealId, close_deal.orderId, close_deal.positionId = 9, 555, 77
+        close_deal.volume, close_deal.filledVolume, close_deal.symbolId = 10, 10, 2
+        close_deal.createTimestamp, close_deal.executionTimestamp, close_deal.tradeSide, close_deal.dealStatus, close_deal.executionPrice = 1600, 2000, 2, 2, 43.66
+        c = close_deal.closePositionDetail
+        c.entryPrice, c.grossProfit, c.swap, c.commission, c.balance, c.moneyDigits = 43.62, 400, 0, -20, 100000, 2
+        self.deferred.callback(ProtoMessage(payloadType=res.payloadType, payload=res.SerializeToString()))
+        self.assertEqual(self.row["position_id"], "77")
+        self.assertEqual(self.row["fill_price"], 43.62)
+        self.assertEqual(len(self.closed), 1)
+        self.assertEqual(self.closed[0][2], "TP hit")
 
 
 if __name__ == "__main__":
