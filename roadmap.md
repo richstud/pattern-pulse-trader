@@ -2,7 +2,8 @@
 - [x] Create and visually check two black-and-gold LBL Strategy logo concepts.
 - [x] Prepare powerful cinematic music for review; verify playable stereo MP3 (43.26 seconds).
 - [x] Prepare motion-graphics video outline and YouTube/Instagram descriptions using only GrowWWW branding and supplied contacts.
-- [ ] Render landscape and vertical videos after the user approves the style, outline and soundtrack.
+- [x] Render approved 45-second YouTube and Instagram videos with narration, cinematic music and GrowWWW contact ending; verify dimensions, duration and playback.
+- Review gaps: narration pronunciation was not checked by ear; vertical safe margins were not checked inside Instagram. The final 1.7 seconds are silent after the approved music ends.
 
 # Tick-box rules, 30-day history and Trade Ledger
 - [x] Leg-out momentum rule (exact open rule confirmed by client), fresh zone filter, spread on entry, per-ticker buffers with units, broker-minimum stop widening, order expiry — dashboard and VPS.
